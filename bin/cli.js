@@ -46,6 +46,7 @@ import {
   selectInitialModel,
   selectSmallModel,
   splitModelRef,
+  splitModelVariant,
   stripUtf8Bom,
   syncAllCatalogs,
   syncProviderCatalog,
@@ -56,6 +57,7 @@ import { discoverUniversalBackends } from '../src/backends/index.js';
 import { resolveClientAdapter, runClientHarness } from '../src/clients/index.js';
 import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
+import { redactSecrets, redactUrl } from '../src/redact.js';
 import {
   autoModeCompatibilityWarning,
   buildClaudeEnv,
@@ -431,7 +433,7 @@ export function assertLaunchModelReadiness({ flags = {}, models = [], providerId
 }
 
 const createVerboseLog = (verbose) => (m) => {
-  if (verbose) process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  if (verbose) process.stderr.write(`${redactSecrets(m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`)}\n`);
 };
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
@@ -567,13 +569,7 @@ const DOCTOR_ENV_KEYS = [
 
 function redactEnvValue(name, value) {
   if (/KEY|TOKEN|SECRET|PASSWORD|AUTH_CONTENT/i.test(name)) return '[redacted]';
-  try {
-    const u = new URL(value);
-    if (u.username || u.password) { u.username = '***'; u.password = '***'; }
-    for (const key of [...u.searchParams.keys()]) u.searchParams.set(key, '***');
-    return u.toString();
-  } catch { /* not a URL */ }
-  return value;
+  return /_URL$/.test(name) ? redactUrl(value) : redactSecrets(value);
 }
 
 function checkLocalBind() {
@@ -600,7 +596,7 @@ function dbAuthWarning(discovery) {
 
 export async function runDoctor({ env = process.env, homedir = resolveHomedir(env), probe = false, loadSqlite } = {}) {
   const checks = [];
-  const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail, ...(hint ? { hint } : {}) });
+  const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail: redactSecrets(detail), ...(hint ? { hint } : {}) });
   const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
   const install = detectInstallation({ homedir, env, ...(loadSqlite ? { loadSqlite } : {}) });
   const dbUnavailable = install.discovery.dbAuthStatus === 'sqlite-unavailable';
@@ -829,11 +825,13 @@ async function doList(flags, { env = process.env, homedir = resolveHomedir(env) 
   const favorites = readFavorites({ env, homedir });
   const catalog = buildModelCatalog(sync.models, {
     defaultRoute: initial,
+    providers: new Map(connected.map((p) => [p.id, p])),
     favorites,
     warn: (m) => process.stderr.write(`${m}\n`),
   });
   const providerModelCounts = new Map();
   for (const entry of catalog.entries) {
+    if (entry.variant) continue;
     providerModelCounts.set(entry.provider, (providerModelCounts.get(entry.provider) || 0) + 1);
   }
   const lines = [];
@@ -914,7 +912,7 @@ async function doUniversalCommand(command, args, flags) {
   let clientOwnsTerminal = false;
   const warn = (m) => {
     if (clientOwnsTerminal && !flags.verbose) return;
-    process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+    process.stderr.write(`${redactSecrets(m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`)}\n`);
   };
   const sources = flags.source ? flags.source.split(',').map((s) => s.trim()).filter(Boolean) : null;
 
@@ -1134,7 +1132,7 @@ async function main() {
   // background request must fail over silently instead of redrawing the screen.
   const warn = (m) => {
     if (claudeOwnsTerminal && !verbose) return;
-    process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+    process.stderr.write(`${redactSecrets(m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`)}\n`);
   };
 
   // Animated preflight only on a real TTY and never in claude -p/print mode,
@@ -1281,7 +1279,7 @@ async function main() {
     const ref = normalized && normalized.startsWith('claude-code/') ? normalized.slice('claude-code/'.length) : normalized;
     const slash = ref ? ref.indexOf('/') : -1;
     if (slash > 0 && slash < ref.length - 1) {
-      rememberModelSelection({ provider: ref.slice(0, slash), modelId: ref.slice(slash + 1), env, homedir });
+      rememberModelSelection({ provider: ref.slice(0, slash), modelId: splitModelVariant(ref.slice(slash + 1)).modelId, env, homedir });
     }
   };
   rememberGatewayModel(savedClaudeModel);
@@ -1311,9 +1309,11 @@ async function main() {
         token: entry.token,
         tokenSource: entry.tokenSource,
         model: initial.modelId,
+        variant: initial.variant,
         modelSource: initial.source,
         haikuProvider: small.provider || initial.provider,
         haikuModel: small.modelId,
+        haikuVariant: small.variant,
         family: modelFamily(initial.modelId),
         contextTokens: modelContextLimit(sync.models, initial.provider, initial.modelId),
         anthropicNative: entry.nativeAnthropic === true,
@@ -1462,8 +1462,8 @@ async function main() {
       // OpenCode-managed providers run through the local `opencode serve` API;
       // that needs the discovered binary.
       opencodeBinary: install.binary,
-      defaultRoute: { provider: upstream.providerId, modelId: upstream.model },
-      haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel },
+      defaultRoute: { provider: upstream.providerId, modelId: upstream.model, variant: upstream.variant },
+      haikuRoute: { provider: haikuProvider, modelId: upstream.haikuModel, variant: upstream.haikuVariant },
       models: catalogModels,
       aliases: routes.aliases,
       logger: log,
@@ -1483,8 +1483,8 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const servedDefault = servedModelId(upstream.providerId, upstream.model);
-  const servedHaiku = servedModelId(haikuProvider, upstream.haikuModel);
+  const servedDefault = servedModelId(upstream.providerId, upstream.model) + (upstream.variant ? '#' + upstream.variant : '');
+  const servedHaiku = servedModelId(haikuProvider, upstream.haikuModel) + (upstream.haikuVariant ? '#' + upstream.haikuVariant : '');
   stepProxy.succeed(`127.0.0.1:${proxy.port} · /model: ${catalogModels.length} models`);
 
   const providerCounts = new Map();
@@ -1796,7 +1796,7 @@ export function handleEntrypointError(err, cleanup = null) {
     // CLI usage mistakes get a clean, actionable message (no stack trace).
     process.stderr.write(`${err.message}\n`);
   } else {
-    process.stderr.write(`openbridge: unexpected error: ${err.stack || err.message}\n`);
+    process.stderr.write(`openbridge: unexpected error: ${redactSecrets(err.stack || err.message)}\n`);
   }
   process.exitCode = 1;
 }

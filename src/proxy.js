@@ -24,10 +24,12 @@ import {
   createServeToolTagParser,
   sanitizeQuotaDetail,
   serveChat,
+  splitModelVariant,
   startOpencodeServer,
   userAgent,
 } from './opencode.js';
 import { createServeToolBridge } from './serve-tool-bridge.js';
+import { redactErrorText, redactSecrets, redactUrl } from './redact.js';
 import { isContextGuardEnabled, parseScopedPath, resolveContextReserve } from './context.js';
 import { resolveModelContextInfoFromModels } from './context-resolver.js';
 import { createContextTracker } from './context-tracker.js';
@@ -67,6 +69,11 @@ export function normalizeModelId(id) {
   let ref = String(id || '');
   while (ref.startsWith(MODEL_ID_PREFIX + '/')) ref = ref.slice(MODEL_ID_PREFIX.length + 1);
   return ref;
+}
+
+function usesServeLane(provider, id) {
+  return provider?.viaServe === true || provider?.integrationID === 'opencode' ||
+    id === 'opencode' || id === 'opencode-go' || /^console-/.test(id);
 }
 
 const SESSION_PIN_RETRY_DELAY_MS = 100;
@@ -117,7 +124,7 @@ export function extractClaudeSessionId(input) {
  * normalization are resolved deterministically (default route, then canonical
  * raw id, then lexical order), losers are omitted, and a warning is emitted.
  */
-export function buildModelCatalog(models, { defaultRoute = null, favorites = null, warn = null } = {}) {
+export function buildModelCatalog(models, { defaultRoute = null, favorites = null, warn = null, providers = null } = {}) {
   const favSet = new Set(
     (favorites || [])
       .map((f) => (typeof f === 'string' ? normalizeServedModel(f) : normalizeServedModel(null, f?.provider, f?.modelId)))
@@ -151,6 +158,9 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       isFavorite: favSet.has(servedModelId(provider, modelId).toLowerCase()),
       createdAt: createdAtRaw,
       contextTokens,
+      variants: !providers || usesServeLane(providers.get(provider), provider)
+        ? Object.keys(m.variants || {}).filter((name) => /^[a-zA-Z0-9_.-]+$/.test(name) && m.variants[name]?.disabled !== true)
+        : [],
     });
   }
 
@@ -208,6 +218,7 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
   const ordered = picked.filter((e) => winners.has(e));
   const data = [];
   const entries = [];
+  const variantsByModel = new Map();
   const aliasMap = new Map();
   // Reserve every winning served id first so a generated alias from one model
   // can never overwrite another model's canonical served id.
@@ -235,12 +246,16 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       is_favorite: Boolean(e.isFavorite),
     };
     if (e.createdAt) entry.created_at = e.createdAt;
+    if (e.variants.length) {
+      entry.variants = e.variants;
+      variantsByModel.set(served, e.variants);
+    }
     if (e.contextTokens) {
       entry.max_input_tokens = e.contextTokens;
       entry.context_window = e.contextTokens;
     }
     data.push(entry);
-    entries.push({
+    const item = {
       id: served,
       data: entry,
       provider: e.provider,
@@ -250,12 +265,22 @@ export function buildModelCatalog(models, { defaultRoute = null, favorites = nul
       isFavorite: Boolean(e.isFavorite),
       createdAt: e.createdAt,
       contextTokens: e.contextTokens,
-    });
+    };
+    entries.push(item);
+    for (const variant of e.variants) {
+      const id = `${served}#${variant}`;
+      if (aliasMap.has(id)) continue;
+      aliasMap.set(id, { ...route, variant });
+      const dataEntry = { ...entry, id, display_name: `${entry.display_name} · ${variant}` };
+      data.push(dataEntry);
+      entries.push({ ...item, id, data: dataEntry, variant });
+    }
   }
   return {
     data,
     entries,
     aliasMap,
+    variantsByModel,
     collisions,
     first_id: data.length ? data[0].id : null,
     last_id: data.length ? data[data.length - 1].id : null,
@@ -291,12 +316,13 @@ export function parseModelRef(requested, { providers, defaultRoute, haikuRoute, 
   const slash = ref.indexOf('/');
   if (slash > 0 && providers) {
     const provider = ref.slice(0, slash);
-    const rest = ref.slice(slash + 1);
+    const { modelId, variant } = splitModelVariant(ref.slice(slash + 1));
     const has = typeof providers.has === 'function' ? providers.has(provider) : Boolean(providers[provider]);
     if (has) {
       // Collapsed served ids lose a doubled provider segment; recover the raw
       // upstream id from the alias map when it is known.
-      return alias(`${provider}/${rest}`) || { provider, modelId: rest };
+      const route = alias(`${provider}/${modelId}`) || { provider, modelId };
+      return variant ? { ...route, variant } : route;
     }
   }
   if (HAIKU_TIER_RE.test(ref) && haikuRoute) return haikuRoute;
@@ -1683,7 +1709,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     try {
       chunk = JSON.parse(raw);
     } catch {
-      log(`[openbridge] skipping unparseable upstream SSE chunk: ${raw.slice(0, 120)}`);
+      log(`[openbridge] skipping unparseable upstream SSE chunk: ${redactErrorText(raw, 120)}`);
       return;
     }
     if (chunk.error) throw new Error(chunk.error.message || 'upstream stream error');
@@ -1962,7 +1988,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       ok: false,
       status: 502,
       type: 'api_error',
-      message: `OpenBridge could not reach upstream (${baseUrl}): ${err.message}`,
+      message: `OpenBridge could not reach upstream (${redactUrl(baseUrl)}): ${err.message}`,
       authFailure: false,
     };
   }
@@ -1985,7 +2011,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       ok: false,
       status: up.status,
       type: statusToErrorType(up.status),
-      message: withFreeTierHint(message, text),
+      message: withFreeTierHint(redactErrorText(message), text),
       headers: Object.keys(nativeHeaders).length ? nativeHeaders : undefined,
       authFailure: (up.status === 401 || up.status === 403) && !quotaRefusal,
     };
@@ -2126,7 +2152,7 @@ function sendAnthropicError(res, status, type, message, extraHeaders = null) {
     return;
   }
   res.writeHead(status, extraHeaders ? { ...JSON_HDR, ...extraHeaders } : JSON_HDR);
-  res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+  res.end(JSON.stringify({ type: 'error', error: { type, message: redactSecrets(message) } }));
 }
 
 /**
@@ -2511,7 +2537,7 @@ function resolveUniversalRoute(rawModel, opts) {
       customAliases: opts.customAliases,
     });
     if (parsed?.provider && opts.providers.has(parsed.provider)) {
-      return { provider: parsed.provider, modelId: parsed.modelId };
+      return parsed;
     }
     const slash = requested.indexOf('/');
     if (slash > 0) {
@@ -2561,7 +2587,9 @@ async function handleRequest(req, res, opts, log) {
     let modelInfo = null;
     if (modelQuery) {
       const target = modelRefForStatusQuery(opts, modelQuery);
-      modelInfo = await resolveContextForModel(opts, target.provider, target.modelId, { allowRefresh: true });
+      const { modelId, variant } = splitModelVariant(target.modelId);
+      modelInfo = await resolveContextForModel(opts, target.provider, modelId, { allowRefresh: true });
+      if (variant) modelInfo.variant = variant;
     }
     const snapshot = tracker.project(token, modelInfo, launch);
     if (!snapshot) {
@@ -2590,7 +2618,7 @@ async function handleRequest(req, res, opts, log) {
       JSON.stringify({
         object: 'list',
         data: allEntries.map((e) => ({
-          id: `${e.provider}/${e.modelId || e.id}`,
+          id: `${e.provider}/${e.modelId || e.id}${e.variant ? '#' + e.variant : ''}`,
           object: 'model',
           created: Math.floor(Date.now() / 1000),
           owned_by: e.provider || 'openbridge',
@@ -2605,7 +2633,7 @@ async function handleRequest(req, res, opts, log) {
     res.end(
       JSON.stringify({
         models: allEntries.map((e) => {
-          const mid = `${e.provider}/${e.modelId || e.id}`;
+          const mid = `${e.provider}/${e.modelId || e.id}${e.variant ? '#' + e.variant : ''}`;
           return {
             name: `models/${mid}`,
             displayName: e.data?.display_name || mid,
@@ -2624,7 +2652,7 @@ async function handleRequest(req, res, opts, log) {
         JSON.stringify({
           object: 'list',
           data: allEntries.map((e) => ({
-            id: `${e.provider}/${e.modelId || e.id}`,
+            id: `${e.provider}/${e.modelId || e.id}${e.variant ? '#' + e.variant : ''}`,
             object: 'model',
             created: Math.floor(Date.now() / 1000),
             owned_by: e.provider || 'openbridge',
@@ -2700,7 +2728,7 @@ async function handleRequest(req, res, opts, log) {
     const id = normalizeModelId(raw);
     const route =
       (catalog.aliasMap && (catalog.aliasMap.get(raw) || catalog.aliasMap.get(id))) || null;
-    const candidate = route ? servedModelId(route.provider, route.modelId) : null;
+    const candidate = route ? servedModelId(route.provider, route.modelId) + (route.variant ? '#' + route.variant : '') : null;
     const entry =
       catalog.data.find((m) => m.id === raw) ||
       catalog.data.find((m) => m.id === id) ||
@@ -2796,6 +2824,10 @@ async function handleRequest(req, res, opts, log) {
     }
     const modelHint = geminiMatch ? geminiModel : body.model;
     const route = resolveUniversalRoute(modelHint, opts);
+    if (route.variant) {
+      sendProtocolError(res, universalProto, 400, 'OpenBridge: model variants require the /v1/messages serve route', 'invalid_request_error');
+      return;
+    }
     const provider = opts.providers.get(route.provider);
     if (!provider) {
       sendProtocolError(res, universalProto, 404, `OpenBridge: unknown provider ${route.provider}`, 'not_found_error');
@@ -3170,6 +3202,18 @@ export function streamUsageRetryBody(body, status, text) {
   return retry;
 }
 
+function resolveServeVariant(route, body, variants) {
+  const effort = body.output_config?.effort;
+  const thinking = body.thinking;
+  const requested = thinking?.type === 'disabled' ? 'none' : effort;
+  const variant = route.variant || (variants.includes(requested) ? requested : undefined);
+  const thinkingHandled = !thinking?.type ||
+    (thinking.type === 'adaptive' && Boolean(variant)) ||
+    (thinking.type === 'disabled' && variant === 'none');
+  const ignored = (effort != null && effort !== variant) || !thinkingHandled || thinking?.budget_tokens != null;
+  return { variant, ignored };
+}
+
 /**
  * Execute one route attempt. Returns a structured outcome so handleMessages
  * can fail over on auth failures before any bytes were written to `res`.
@@ -3208,12 +3252,7 @@ async function attemptRoute({
   const protocol = providerProtocolFor(provider, target);
   // OpenCode owns authentication for its managed models. Even when a model
   // advertises a compatible HTTP protocol, route it through local `opencode serve`.
-  const usesServe =
-    provider.viaServe === true ||
-    provider.integrationID === 'opencode' ||
-    route.provider === 'opencode' ||
-    route.provider === 'opencode-go' ||
-    /^console-/.test(route.provider || '');
+  const usesServe = usesServeLane(provider, route.provider);
 
   const warnAutoModeIfRequested = (lane) => {
     if (detectAutoModeRequest(req, body).requested) {
@@ -3222,13 +3261,13 @@ async function attemptRoute({
   };
   if (usesServe) {
     warnAutoModeIfRequested('opencode serve');
-    if (body.output_config?.effort != null || body.thinking?.type || body.thinking?.budget_tokens != null) {
-      opts.warnServeEffortOnce(route, isBackground);
-    }
+    const variants = opts.catalog.variantsByModel.get(routeServedModel) || [];
+    const { variant, ignored } = resolveServeVariant(route, body, variants);
+    if (ignored) opts.warnServeEffortOnce(route, isBackground);
     const outcome = await handleServeLane({
       res,
       body,
-      route,
+      route: variant ? { ...route, variant } : route,
       provider,
       opts,
       log,
@@ -3326,7 +3365,7 @@ async function attemptRoute({
       ok: false,
       status: 502,
       type: 'api_error',
-      message: `OpenBridge could not reach ${route.provider} (${baseUrl}): ${err.message}`,
+      message: `OpenBridge could not reach ${route.provider} (${redactUrl(baseUrl)}): ${err.message}`,
       authFailure: false,
     };
   }
@@ -3347,12 +3386,12 @@ async function attemptRoute({
     if (retryAfter && (up.status === 429 || quotaRefusal)) quotaHeaders['retry-after'] = retryAfter;
     if (quotaRefusal) quotaHeaders['x-should-retry'] = 'false';
     const effectiveStatus = quotaRefusal && up.status !== 429 ? 429 : up.status;
-    log(`[openbridge] ${route.provider} upstream ${up.status}: ${message}`);
+    log(`[openbridge] ${route.provider} upstream ${up.status}: ${redactErrorText(message)}`);
     return {
       ok: false,
       status: effectiveStatus,
       type: effectiveStatus === 429 ? 'rate_limit_error' : statusToErrorType(up.status),
-      message: withFreeTierHint(message, text),
+      message: withFreeTierHint(redactErrorText(message), text),
       headers: Object.keys(quotaHeaders).length ? quotaHeaders : undefined,
       authFailure: isCredentialRejected(up.status) && !quotaRefusal,
     };
@@ -3890,13 +3929,14 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   // OpenCode. OpenCode Zen's free tier refuses such requests (a request with
   // Claude-style tool names gets `FreeUsageLimitError`), so free models keep
   // the prompt-tool channel instead; paid/key-backed routes get the bridge.
-  const bridgeForRoute = opts.toolBridge && !isFreeOpencodeModel(route.modelId) ? opts.toolBridge : null;
+  const bridgeForRoute = opts.toolBridge && !routeIsFreeOpencode(route.provider, route.modelId, provider) ? opts.toolBridge : null;
   const attemptServe = async () => {
     server = await opts.ensureServe();
     return chatImpl({
       server,
       providerID: route.provider,
       modelId: route.modelId,
+      ...(route.variant ? { variant: route.variant } : {}),
       body,
       fetchImpl,
       log,
@@ -4022,7 +4062,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify(anth));
     }
-    return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true };
+    return { ok: true, usage: sseMeta?.usage, estimatedInput: true, estimatedOutput: true, variant: route.variant };
   } catch (err) {
     keepalive?.stop();
     clearProgressTimers();
@@ -4037,7 +4077,8 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       type: err && err.errorType,
       message: err && err.message,
     });
-    const emitCommittedError = async (outcome) => {
+    const emitCommittedError = async (rawOutcome) => {
+      const outcome = { ...rawOutcome, message: redactSecrets(rawOutcome.message) };
       if (!res.headersSent) return outcome;
       // Even a keepalive commits the headers. Both serve deadlines must
       // signal a non-retryable error in the stream itself from here on.
@@ -4142,7 +4183,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       );
     const status = authFailure ? errorStatus : modelMissing ? errorStatus || 404 : 502;
     const type = authFailure ? 'authentication_error' : modelMissing ? 'not_found_error' : 'api_error';
-    const detail = err && err.message ? err.message : 'unknown error';
+    const detail = err && err.message ? redactErrorText(err.message) : 'unknown error';
     const typeDetail =
       err && err.errorType && !detail.includes(err.errorType) ? ` (${err.errorType})` : '';
     const label = isServeDeadError(err) ? 'local opencode serve failed' : 'OpenCode run failed';
@@ -4363,7 +4404,8 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
 
   // A committed SSE response can finish with an error. Do not let its HTTP
   // 200 count as a successful attempt or persist the selected model.
-  const failStream = async (message, started = false) => {
+  const failStream = async (rawMessage, started = false) => {
+    const message = redactErrorText(rawMessage);
     if (!res.headersSent) res.writeHead(200, SSE_HDR);
     if (started) {
       writeEvent('error', { type: 'error', error: { type: 'api_error', message } });
@@ -4430,7 +4472,7 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
     raw = await up.text();
   } catch (err) {
     if (aborted()) return { aborted: true, truncated: false };
-    sendAnthropicError(res, 502, 'api_error', `Upstream stream error: ${err.message}`);
+    sendAnthropicError(res, 502, 'api_error', redactErrorText(`Upstream stream error: ${err.message}`));
     return { truncated: false };
   }
   if (aborted()) return { aborted: true, truncated: false };
@@ -4438,7 +4480,7 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
   try {
     json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
   } catch (err) {
-    sendAnthropicError(res, 502, 'api_error', `Upstream stream error: ${err.message}`);
+    sendAnthropicError(res, 502, 'api_error', redactErrorText(`Upstream stream error: ${err.message}`));
     return { truncated: false };
   }
   if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
@@ -4616,7 +4658,7 @@ async function handleMessages(req, res, opts, log) {
   const servedDefault = servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const servedHaiku = servedModelId(haikuRoute.provider, haikuRoute.modelId);
   const isConversationTurn = Array.isArray(body.tools) && body.tools.length > 0;
-  const parsedRequested = parseModelRef(requestedModel, parseOpts);
+  const parsedRequested = rawModel ? parseModelRef(requestedModel, parseOpts) : defaultRoute;
   const canonicalRequested = servedModelId(parsedRequested.provider, parsedRequested.modelId);
   const requestedAlias =
     !looksServed &&
@@ -4624,10 +4666,10 @@ async function handleMessages(req, res, opts, log) {
     !isCustomModelAlias &&
     isAliasRequest(requestedModel, rawModel, canonicalRequested, defaultRoute, haikuRoute, opts.customAliases);
   const requestedBackgroundDefault =
-    !isConversationTurn &&
+    !parsedRequested.variant && !isConversationTurn &&
     (canonicalRequested === servedHaiku || canonicalRequested === servedDefault || requestedAlias);
   const bareResumeDefault =
-    Boolean(opts.resumeMode && !opts.resumeSessionId && !opts.lockModel) &&
+    Boolean(!parsedRequested.variant && opts.resumeMode && !opts.resumeSessionId && !opts.lockModel) &&
     (canonicalRequested === servedDefault || canonicalRequested === servedHaiku);
 
   // Session restore: a pinned/resumed session's own /model pick wins for
@@ -4675,6 +4717,14 @@ async function handleMessages(req, res, opts, log) {
   }
 
   const contextTabToken = req.openbridgeTabToken || (sessionId ? `session:${sessionId}` : null);
+  if (route.variant) {
+    const variants = catalog.variantsByModel.get(servedModelId(route.provider, route.modelId)) || [];
+    if (!usesServeLane(providers.get(route.provider), route.provider) || !variants.includes(route.variant)) {
+      const allowed = variants.length ? variants.join(', ') : 'none advertised';
+      sendAnthropicError(res, 400, 'invalid_request_error', `OpenBridge: unsupported variant "${route.variant}" for ${route.provider}/${route.modelId}. Available variants: ${allowed}`);
+      return;
+    }
+  }
   const contextLaunch = contextTabToken && opts.contextTab && opts.contextTab.tabToken === contextTabToken ? opts.contextTab : {};
   const contextModel = await resolveContextForModel(opts, route.provider, route.modelId, { allowRefresh: true });
   const contextEnv = opts.contextEnv || process.env;
@@ -4890,7 +4940,7 @@ async function handleMessages(req, res, opts, log) {
       try {
         const modelInfo = await resolveContextForModel(opts, current.provider, current.modelId);
         opts.contextTracker?.updateAfterResponse(contextTabToken, {
-          model: modelInfo,
+          model: { ...modelInfo, variant: outcome.variant },
           usage: outcome.usage,
           fallbackInputTokens: estimateTokens(body),
           estimatedInput: Boolean(outcome.estimatedInput),
@@ -5008,8 +5058,9 @@ export function startProxy(opts) {
     authScheme = 'bearer',
     providerLabel = 'upstream',
   } = opts || {};
-  const log = logger || (() => {});
-  const writeWarn = warn || (() => {});
+  // Redact in one place: messages quote upstream errors, URLs and serve stderr.
+  const log = logger ? (message) => logger(redactSecrets(message)) : () => {};
+  const writeWarn = warn ? (message) => warn(redactSecrets(message)) : () => {};
 
   // Provider registry: either an explicit Map/array of provider connections or
   // the legacy single-upstream opts (baseUrl/token/model).
@@ -5081,10 +5132,10 @@ export function startProxy(opts) {
   }
 
   const defaultRoute = opts?.defaultRoute && opts.defaultRoute.provider && opts.defaultRoute.modelId
-    ? { provider: opts.defaultRoute.provider, modelId: opts.defaultRoute.modelId }
+    ? { provider: opts.defaultRoute.provider, modelId: opts.defaultRoute.modelId, variant: opts.defaultRoute.variant }
     : { provider: legacyId, modelId: model };
   const haikuRoute = opts?.haikuRoute && opts.haikuRoute.provider && opts.haikuRoute.modelId
-    ? { provider: opts.haikuRoute.provider, modelId: opts.haikuRoute.modelId }
+    ? { provider: opts.haikuRoute.provider, modelId: opts.haikuRoute.modelId, variant: opts.haikuRoute.variant }
     : { provider: defaultRoute.provider, modelId: haikuModel || defaultRoute.modelId };
   if (!providers.has(defaultRoute.provider) && providers.size === 1) {
     // Legacy callers pass model= without a provider; adopt the only provider.
@@ -5131,8 +5182,8 @@ export function startProxy(opts) {
   const warnedServeEffort = new Set();
   const warnServeEffortOnce = ({ provider, modelId }, isBackground) => {
     const key = JSON.stringify([provider, modelId]);
-    const msg = `[openbridge] opencode serve uses the default reasoning settings for ${servedModelId(provider, modelId)}. ` +
-      'OpenBridge does not forward output_config.effort or thinking on this route.';
+    const msg = `[openbridge] opencode serve could not apply all requested reasoning settings for ${servedModelId(provider, modelId)}. ` +
+      'Check output_config.effort and thinking against the available model variants.';
     if (!loggedServeEffort.has(key)) {
       loggedServeEffort.add(key);
       log(msg);
@@ -5160,7 +5211,7 @@ export function startProxy(opts) {
     }));
   }
   const favorites = opts?.favorites ?? readFavorites({ env: opts?.stateEnv || process.env });
-  const catalog = buildModelCatalog(catalogModels, { defaultRoute, favorites, warn: writeWarn });
+  const catalog = buildModelCatalog(catalogModels, { defaultRoute, favorites, warn: writeWarn, providers });
   const contextTracker = opts?.contextTracker || createContextTracker({
     ...(Number.isFinite(Number(opts?.contextTtlMs)) ? { ttlMs: Math.max(1000, Math.floor(Number(opts.contextTtlMs))) } : {}),
     ...(Number.isFinite(Number(opts?.contextMaxTabs)) ? { maxTabs: Math.max(1, Math.floor(Number(opts.contextMaxTabs))) } : {}),

@@ -19,6 +19,7 @@ import {
   resetOpencodeCaches,
 } from '../src/opencode.js';
 import { assertLaunchModelReadiness, runDoctor } from '../bin/cli.js';
+import { buildModelCatalog } from '../src/proxy.js';
 
 const CLI = fileURLToPath(new URL('../bin/cli.js', import.meta.url));
 
@@ -401,6 +402,53 @@ test('fetchOpencodeServiceCatalog rejects empty and malformed catalogs without c
   assert.equal(cached.ok, true);
   assert.equal(cached.cached, true);
   assert.equal(cached.models.length, 1);
+});
+
+test('live /api/model variant arrays normalize into the internal variant map and serve-lane listings', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  // Shape captured from opencode v2.6.7 `GET /api/model`: models list
+  // variants as [{ id, settings }], not a name-keyed map.
+  const { server } = await startLiveService({
+    models: [
+      {
+        id: 'hy4.1-flash',
+        modelID: 'hy4.1-flash',
+        providerID: 'opencode',
+        type: 'chat',
+        name: 'Hy4.1 flash',
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+        context: 32768,
+        enabled: true,
+        status: 'active',
+        variants: [
+          { id: 'none', settings: { reasoning: { effort: 'none' } } },
+          { id: 'high', settings: { reasoning: { effort: 'high' } } },
+        ],
+      },
+    ],
+  });
+  t.after(() => server.close());
+  const { home, env } = await makeDoctorEnv(t, portOf(server));
+
+  const catalog = await fetchOpencodeServiceCatalog({ homedir: home, env, allowSpawn: false });
+  assert.equal(catalog.ok, true, JSON.stringify(catalog));
+  const entry = catalog.models.find((m) => m.modelId === 'hy4.1-flash');
+  assert.deepEqual(entry.variants, {
+    none: { reasoning: { effort: 'none' } },
+    high: { reasoning: { effort: 'high' } },
+  });
+
+  // The --list/launch path maps live entries and builds the served catalog.
+  const built = buildModelCatalog(
+    catalog.models.map((m) => ({ id: m.modelId, name: m.name, free: m.free, tools: m.tools !== false, variants: m.variants, live: true })),
+    { providers: new Map([['opencode', { viaServe: true }]]) },
+  );
+  const served = 'claude-code/opencode/hy4.1-flash';
+  assert.deepEqual(built.data.find((m) => m.id === served).variants, ['none', 'high']);
+  assert.ok(built.data.some((m) => m.id === `${served}#high`));
+  assert.deepEqual(built.variantsByModel.get(served), ['none', 'high']);
 });
 
 test('doctor falls back without poisoning the cache when /api/model returns an empty catalog', async (t) => {

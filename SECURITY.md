@@ -91,6 +91,13 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
   process.
 - `--verbose` logs routing and translation metadata. It must never print
   credential values; report it if you see one.
+- Log lines and error responses written by OpenBridge pass through
+  `src/redact.js`: URL userinfo, query values and fragments, key-like URL path
+  segments, known key formats and `Bearer`/`Basic` or `name: value` secrets
+  that are long enough to look like a key become `***`, and upstream error text
+  is cut at 1000 characters. Short passwords and keys in an unknown format can
+  still slip through, and a native stream is relayed as received, so read a log
+  before you share it.
 - The isolated Claude Code settings file contains the local proxy token, not
   provider keys.
 - Never paste `auth.json` or `opencode.json` into an issue. Redact model ids and

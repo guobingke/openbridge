@@ -193,7 +193,7 @@ test('statusLine helper renders live, mismatch, unknown, compact-soon, and proxy
       ? {
           tabId: 'a1b2',
           launchWindowTokens: 4194304,
-          activeModel: { provider: 'p', modelId: 'small', fullModelId: 'claude-code/p/small', contextLimit: 200000, limitSource: 'live-api', windowMismatch: true },
+          activeModel: { provider: 'p', modelId: 'small', variant: 'high', fullModelId: 'claude-code/p/small', contextLimit: 200000, limitSource: 'live-api', windowMismatch: true },
           usage: { contextUsedTokens: 180000, utilizationPct: 90 },
         }
       : {
@@ -226,6 +226,7 @@ test('statusLine helper renders live, mismatch, unknown, compact-soon, and proxy
   assert.match(normal, /^#a1b2 p\/m · 1\.0k\/200k \(0\.5%\) \[live\]$/);
   const mismatch = await run(['--url', url, '--tab', 'a1b2'], JSON.stringify({ model: { id: 'claude-code/p/small' } }));
   assert.match(mismatch, /180k\/200k \(90\.0%\)/);
+  assert.match(mismatch, /p\/small#high/);
   assert.match(mismatch, /≠launch:4\.19m → \/context stale/);
   assert.match(mismatch, /\[compact soon\]/);
   assert.ok(calls.every((u) => u.startsWith(`/s/${token}/openbridge/context`)), calls.join(','));

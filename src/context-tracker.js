@@ -28,6 +28,7 @@ function normalizeModel(model = {}) {
     provider,
     modelId,
     fullModelId,
+    ...(model.variant ? { variant: model.variant } : {}),
     contextLimit: limit,
     limitSource: model.limitSource || model.source || 'unknown',
     upstreamContextTokens: Number.isFinite(Number(model.upstreamContextTokens)) && Number(model.upstreamContextTokens) > 0
@@ -244,6 +245,9 @@ export function createContextTracker({ ttlMs = DEFAULT_TTL_MS, maxTabs = DEFAULT
         };
     if (modelInput) {
       const model = normalizeModel(modelInput);
+      if (!model.variant && view.activeModel?.fullModelId === model.fullModelId && view.activeModel.variant) {
+        model.variant = view.activeModel.variant;
+      }
       model.windowMismatch = windowMismatch(view, model);
       view.activeModel = model;
       const usage = withContextLimit({ ...view.usage }, model.contextLimit);

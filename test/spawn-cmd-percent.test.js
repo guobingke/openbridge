@@ -27,6 +27,11 @@ const TRICKY_ARGS = [
   '<in >out',
   'x^y',
   '^^',
+  '^',
+  '!',
+  'a;b=c,[d]{e}$f`g',
+  "'single'",
+  '%UNPAIRED',
   '(a)',
   'x)',
   'say "hi"',
@@ -76,6 +81,12 @@ test('quoteCmdArg: leaves plain arguments bare and caret-escapes cmd.exe metacha
   assert.equal(quoteCmdArg('say "hi"'), '^^^"say \\^^^"hi\\^^^"^^^"');
   assert.equal(quoteCmdArg('C:\\dir\\'), 'C:\\dir\\');
   assert.equal(quoteCmdArg('C:\\my dir\\'), '^^^"C:\\my dir\\\\^^^"');
+  assert.equal(quoteCmdArg('^'), '^^^"^^^^^^^"');
+  assert.equal(quoteCmdArg('!'), '^^^"^^^!^^^"');
+  assert.equal(quoteCmdArg('%UNPAIRED'), '^^^"^^^%UNPAIRED^^^"');
+  // Ordinary punctuation stays bare (no over-quoting):
+  assert.equal(quoteCmdArg('a;b=c,[d]{e}$f`g'), 'a;b=c,[d]{e}$f`g');
+  assert.equal(quoteCmdArg("'single'"), "'single'");
 });
 
 test('buildCmdInvocation: no percent sign in a shim argument is left where cmd.exe can expand it', () => {

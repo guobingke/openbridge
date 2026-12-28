@@ -6,7 +6,7 @@
   <img src="https://raw.githubusercontent.com/d-kavinraja/openbridge/main/assets/logo-dark.svg" alt="openbridge — Zero-Config Multi-Provider Gateway for Claude Code" width="560">
 </picture>
 
-**Your OpenCode models. Inside Claude Code.**
+**Every coding client. Your connected models.**
 
 Zero config. Zero runtime dependencies. Zero keys to paste.
 
@@ -22,10 +22,12 @@ Zero config. Zero runtime dependencies. Zero keys to paste.
 
 ---
 
-OpenBridge starts a small local proxy, points Claude Code at it, and tears it down
-when Claude Code exits. Every provider you already connected in **OpenCode** —
+OpenBridge starts a small local proxy, points your client at it, and tears it down
+when the client exits. Every provider you already connected in **OpenCode** —
 including the free OpenCode Zen tier — shows up in `/model`, and each session
-remembers its own pick.
+remembers its own pick. Claude Code is the default client; `--source` pairs any
+supported client with any signed-in CLI, API key, or local server instead (see
+[Use any client with any signed-in CLI](#use-any-client-with-any-signed-in-cli)).
 
 There is no account, no key to paste, no second config file, and no daemon left
 behind. It reads the setup you already have.
@@ -42,9 +44,25 @@ behind. It reads the setup you already have.
 
 <br>
 
+## Contents
+
+[Quick start](#quick-start) ·
+[What it gives you](#what-it-gives-you) ·
+[Usage](#usage) ·
+[CLI](#cli) ·
+[How it works](#how-it-works) ·
+[Use any client with any signed-in CLI](#use-any-client-with-any-signed-in-cli) ·
+[Environment variables](#environment-variables) ·
+[Local API](#local-api) ·
+[Design constraints](#design-constraints) ·
+[Troubleshooting](#troubleshooting) ·
+[Development](#development) ·
+[Contributors](#contributors) ·
+[License](#license)
+
 ## Quick start
 
-Requires **Node.js 20+** (22.5+ recommended for offline `opencode.db` SQLite credential discovery), an OpenCode CLI that is signed in, and the Claude Code CLI.
+Requires **Node.js 20+** (22.5+ recommended for offline `opencode.db` SQLite credential discovery), an OpenCode CLI that is signed in, and the client CLI you launch (Claude Code by default).
 
 ```bash
 # 1. one-time: connect at least one provider
@@ -124,6 +142,9 @@ through a provider env var such as `OPENROUTER_API_KEY`.
 | **Silent failover** | A 401/403 invalidates the affected credential- or model-scoped route for a short TTL (60 seconds by default); the proxy reroutes to a working route, and a successful response or TTL expiry clears the invalidation and heals the session pin. |
 | **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. OpenCode-managed providers (`opencode`, `console-*`, entitled `opencode-go`) always run through that local runtime. |
 | **Serve-lane continuity & tools** | OpenCode-managed models receive the full multi-turn transcript, system instructions, and Claude Code tool definitions, and return native tool calls. Long prompts keep the newest user turn and reminders, and stalled runs fail cleanly with a non-retryable error instead of hanging. |
+| **Any client × any source** | Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, or `serve` mode paired with OpenCode models, signed-in CLIs, API keys, or local servers via `--source`. See [Use any client with any signed-in CLI](#use-any-client-with-any-signed-in-cli). |
+| **Reasoning variants** | Advertised serve-lane variants (for example `#high`) are listed in `/model` and pinned separately from the base model id; effort settings map to a matching variant or warn once per model. See [Reasoning variants](#reasoning-variants-for-opencode-serve-models). |
+| **Safe to share** | Logs, error responses, and `openbridge doctor` output redact URL credentials and key-like tokens, and bound upstream error text — pasted diagnostics stay safe to share. |
 | **Local by construction** | Binds `127.0.0.1` on an OS-assigned port and lives only as long as the child process. |
 
 ## Usage
@@ -337,7 +358,7 @@ reported; warnings still exit zero.
 </p>
 
 <p align="center">
-  <img src="assets/architecture-flow.gif" alt="Animated OpenBridge request path — a request leaves the Claude Code CLI, enters the local proxy, moves through live catalog sync, translation, routing and SSE streaming, and lands on an OpenCode-managed serve session or a connected provider" width="860">
+  <img src="assets/architecture-flow.gif" alt="Animated OpenBridge request path — a request leaves the client CLI, enters the local proxy, moves through live catalog sync, translation, routing and SSE streaming, and lands on an OpenCode-managed serve session or a connected provider" width="860">
 </p>
 
 The traffic is one loop: Claude Code believes it is talking to Anthropic, the
@@ -369,10 +390,10 @@ flowchart LR
    0-model and unentitled providers (for example `opencode-go` without a Go
    workspace) are hidden; live names replace stale cache names. Offline, it
    falls back to `opencode models`, provider `/models` and cache with a warning.
-3. Starts a local proxy on `127.0.0.1:<random port>` that translates Claude
-   Code's Anthropic traffic to each provider's wire protocol.
-4. Launches `claude` with `ANTHROPIC_BASE_URL` pointing at that proxy, then
-   cleans everything up on exit.
+3. Starts a local proxy on `127.0.0.1:<random port>` that translates the
+   client's Anthropic traffic to each provider's wire protocol.
+4. Launches the client (Claude Code by default) with its base URL pointing at
+   that proxy, then cleans everything up on exit.
 
 The foreground request streams live. Background and alias calls are buffered, so
 a provider hiccup can never inject a partial sentence into the TUI. All
@@ -381,6 +402,15 @@ third-party providers use their own credentials and wire protocol directly.
 Genuine free-tier quota refusals return a clear reset time and retry advice
 instead of a misleading 429. Streamed tool arguments are repaired before Claude
 Code's tool loop sees them.
+
+### Reasoning variants for `opencode serve` models
+
+Choose an advertised variant in `/model` or pass a quoted model ID such as
+`--model 'opencode/example#high'` when the model offers `high`. The base
+model stays in session history. The status line shows the active variant.
+Without an explicit variant, OpenBridge uses a matching effort name or
+chooses `none` for disabled thinking when available. Unsupported settings,
+including numeric thinking budgets, trigger a warning once per model.
 
 ### Structured tool bridge for `opencode serve` models
 
@@ -740,15 +770,19 @@ src/context-tracker.js   in-memory per-tab context usage tracker
 src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/spawn.js             safe cross-platform spawning
 src/banner.js            startup wordmark/arch banner and ANSI fallbacks
+src/redact.js            credential masking for logs, errors and doctor output
+src/version.js           single package-version read
 test/*.test.js           dependency-free node:test suites
-docs/                    installation, architecture, troubleshooting
+docs/                    installation, architecture, troubleshooting, verification
 website/                 GitHub Pages site (React + Vite + Tailwind)
 ```
 
 Only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json` ship in the
 tarball attached to GitHub Releases. The release workflow creates the GitHub
 Release with that tarball; npm registry publishing is currently disabled. See
-[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR, and
+[docs/verification.md](docs/verification.md) for the current verification
+snapshot (suite counts, pack contents, and functional coverage).
 
 ## Contributors
 
@@ -756,29 +790,31 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (205 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (213 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (27 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
   <a href="https://github.com/liluollk" title="liluollk (15 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (13 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (11 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (9 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
   <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (9 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
-  <a href="https://github.com/guobingke" title="guobingke (5 contributions)"><img src="assets/contributors/guobingke.svg" width="64" height="64" alt="guobingke"></a>
+  <a href="https://github.com/guobingke" title="guobingke (6 contributions)"><img src="assets/contributors/guobingke.svg" width="64" height="64" alt="guobingke"></a>
+  <a href="https://github.com/tamdt131005" title="tamdt131005 (6 contributions)"><img src="assets/contributors/tamdt131005.svg" width="64" height="64" alt="tamdt131005"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/musaaak" title="musaaak (5 contributions)"><img src="assets/contributors/musaaak.svg" width="64" height="64" alt="musaaak"></a>
   <a href="https://github.com/Dani-Google" title="Dani-Google (4 contributions)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
-  <a href="https://github.com/tamdt131005" title="tamdt131005 (4 contributions)"><img src="assets/contributors/tamdt131005.svg" width="64" height="64" alt="tamdt131005"></a>
   <a href="https://github.com/BalderSKY" title="BalderSKY (3 contributions)"><img src="assets/contributors/BalderSKY.svg" width="64" height="64" alt="BalderSKY"></a>
+  <a href="https://github.com/EvenFuzzball70" title="EvenFuzzball70 (2 contributions)"><img src="assets/contributors/EvenFuzzball70.svg" width="64" height="64" alt="EvenFuzzball70"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/pawanshrivas7" title="pawanshrivas7 (2 contributions)"><img src="assets/contributors/pawanshrivas7.svg" width="64" height="64" alt="pawanshrivas7"></a>
   <a href="https://github.com/prascli" title="prascli (2 contributions)"><img src="assets/contributors/prascli.svg" width="64" height="64" alt="prascli"></a>
+  <a href="https://github.com/aliang5204" title="aliang5204 (1 contribution)"><img src="assets/contributors/aliang5204.svg" width="64" height="64" alt="aliang5204"></a>
+  <a href="https://github.com/Amaann190" title="Amaann190 (1 contribution)"><img src="assets/contributors/Amaann190.svg" width="64" height="64" alt="Amaann190"></a>
   <a href="https://github.com/ankitroycodes" title="ankitroycodes (1 contribution)"><img src="assets/contributors/ankitroycodes.svg" width="64" height="64" alt="ankitroycodes"></a>
   <a href="https://github.com/Anshieee" title="Anshieee (1 contribution)"><img src="assets/contributors/Anshieee.svg" width="64" height="64" alt="Anshieee"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
   <a href="https://github.com/Divyanshgupta2580" title="Divyanshgupta2580 (1 contribution)"><img src="assets/contributors/Divyanshgupta2580.svg" width="64" height="64" alt="Divyanshgupta2580"></a>
-  <a href="https://github.com/EvenFuzzball70" title="EvenFuzzball70 (1 contribution)"><img src="assets/contributors/EvenFuzzball70.svg" width="64" height="64" alt="EvenFuzzball70"></a>
   <a href="https://github.com/ladyvengean" title="ladyvengean (1 contribution)"><img src="assets/contributors/ladyvengean.svg" width="64" height="64" alt="ladyvengean"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
   <a href="https://github.com/pranaykhodade1922-dot" title="pranaykhodade1922-dot (1 contribution)"><img src="assets/contributors/pranaykhodade1922-dot.svg" width="64" height="64" alt="pranaykhodade1922-dot"></a>

@@ -9362,6 +9362,7 @@ test('live service catalog: authenticated /api/model + /api/provider + /api/cred
 
   const byId = new Map(catalog.models.map((m) => [`${m.provider}/${m.modelId}`, m]));
   assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').name, 'DeepSeek V4.1 Flash 1214 Free');
+  assert.deepEqual(byId.get('opencode/deepseek-v4.1-flash-free').variants, { low: {}, high: {} });
   assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').protocol, 'openai-chat');
   assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').headers['x-opencode-org-id'], 'org-demo');
   assert.equal(byId.get('opencode/deepseek-v4.1-flash-free').free, true);

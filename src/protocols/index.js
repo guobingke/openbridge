@@ -52,6 +52,7 @@ import {
 } from './gemini.js';
 import { clampEffort, isEffortError, normalizeEffort, parseSupportedEfforts } from './effort.js';
 import { consumeSseStream, safeParseJsonObject } from './sse.js';
+import { redactErrorText } from '../redact.js';
 
 export {
   PROTOCOL_IDS,
@@ -149,7 +150,7 @@ const SSE_HDR = {
 /** Format an error body native to the requesting harness protocol. */
 export function formatProtocolError(protocol, status, message, type = 'api_error', code = null) {
   const proto = normalizeProtocol(protocol);
-  const msg = String(message || 'Request failed');
+  const msg = redactErrorText(message || 'Request failed');
   if (proto === 'anthropic') {
     return { type: 'error', error: { type, message: msg } };
   }
@@ -375,7 +376,7 @@ export async function dispatchUniversalRequest({
     } catch (err) {
       if (signal?.aborted) return { ok: false, aborted: true };
       const status = err?.statusCode || 502;
-      const message = err?.message || 'Backend invocation failed';
+      const message = redactErrorText(err?.message || 'Backend invocation failed');
       const type = status === 429 ? 'rate_limit_error' : status === 401 ? 'authentication_error' : status === 400 ? 'invalid_request_error' : 'api_error';
       if (emitter) {
         emitter.emit({ type: 'error', errorType: inProto === 'openai-responses' && err?.code === 'context_length_exceeded' ? err.code : type, message });
@@ -494,13 +495,13 @@ export async function dispatchUniversalRequest({
         if (ev?.type === 'usage' && ev.usage) lastUsage = ev.usage;
         if (ev?.type === 'done' && ev.usage) lastUsage = ev.usage;
         acc?.push(ev);
-        emitter.emit(ev);
+        emitter.emit(ev.type === 'error' && ev.message ? { ...ev, message: redactErrorText(ev.message) } : ev);
       },
       { signal },
     );
   } catch (err) {
     if (!signal?.aborted) {
-      emitter.emit({ type: 'error', errorType: 'api_error', message: err?.message || 'Stream interrupted' });
+      emitter.emit({ type: 'error', errorType: 'api_error', message: redactErrorText(err?.message || 'Stream interrupted') });
     }
   } finally {
     if (completed && !signal?.aborted && acc && responseId && stateStore) {

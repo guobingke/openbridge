@@ -26,15 +26,24 @@ export function resolveExecutablePath(binary, platform = process.platform) {
   return raw;
 }
 
-const CMD_SPECIAL_CHARS = /[\s"&|<>^()%!]/;
-const CMD_META_CHARS = /([()%!^"<>&|])/g;
+// cmd.exe parses the /c command line once, and a .cmd shim then re-parses its
+// arguments when forwarding %* — so each metacharacter carries the caret escape
+// three times over: two carets are consumed by the two parses, one survives as
+// the literal character handed to the shim's target program.
+const CMD_ESCAPE = '^'.repeat(3);
+const CMD_META_CHARS = new Set(['"', '&', '(', ')', '%', '!', '<', '>', '^', '|']);
 
 /** Quote one argument for a command line interpreted by cmd.exe. */
 export function quoteCmdArg(arg) {
   const s = String(arg ?? '');
-  if (s !== '' && !CMD_SPECIAL_CHARS.test(s)) return s;
+  const needsQuoting = [...s].some((ch) => CMD_META_CHARS.has(ch) || /\s/.test(ch));
+  if (s !== '' && !needsQuoting) return s;
+  // MSVCRT-style escaping keeps embedded quotes/backslashes intact when the .cmd
+  // shim forwards "%*" to the underlying program.
   const quoted = `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
-  return quoted.replace(CMD_META_CHARS, '^^^$1');
+  let escaped = '';
+  for (const ch of quoted) escaped += CMD_META_CHARS.has(ch) ? `${CMD_ESCAPE}${ch}` : ch;
+  return escaped;
 }
 
 /** Build the { file, args } invocation for a Windows .cmd/.bat shim. */

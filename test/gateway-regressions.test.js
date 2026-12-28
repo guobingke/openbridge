@@ -7,9 +7,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { generateTabToken } from '../src/context.js';
 
 import {
   anthropicPromptText,
+  isFreeOpencodeModel,
+  selectInitialModel,
+  syncProviderCatalog,
   modelContextLimit,
   parseServeToolCalls,
   serveChat,
@@ -22,6 +29,7 @@ import {
   detectAutoModeRequest,
   foldInlineSystemMessages,
   openaiToAnthropic,
+  parseModelRef,
   parseSseEvents,
   startProxy,
   stripDsmlTags,
@@ -2050,6 +2058,90 @@ test('Auto Mode warning respects setQuiet(true) on stderr while still logging vi
   assert.equal(res.status, 200);
   assert.equal(logs.filter((m) => /Auto Mode/i.test(m)).length, 1);
   assert.equal(warns.length, 0, 'stderr warn suppressed when interactive TUI owns terminal');
+});
+
+test('serve variants keep the base model for routing, pricing and context', async (t) => {
+  const provider = {
+    id: 'opencode',
+    viaServe: true,
+    liveModels: [{ modelId: 'iceman-free', context: 32000, variants: { low: {}, high: { internal: true }, none: {} } }],
+  };
+  const { models } = await syncProviderCatalog({ provider });
+  const base = 'claude-code/opencode/iceman-free';
+  const route = { provider: 'opencode', modelId: 'iceman-free', variant: 'high' };
+  assert.deepEqual(parseModelRef(base + '#high[1m]', { providers: new Map([['opencode', provider]]) }), route);
+  assert.equal(isFreeOpencodeModel('iceman-free#high'), true);
+  assert.equal(isFreeOpencodeModel('paid#free'), false);
+  assert.equal(isFreeOpencodeModel('iceman-free#high', { free: false }), false);
+  const initial = selectInitialModel({ models, modelOverride: 'opencode/iceman-free#high' });
+  assert.equal(initial.modelId, route.modelId);
+  assert.equal(initial.variant, 'high');
+
+  const pins = [];
+  const contexts = [];
+  const saved = [];
+  const token = generateTabToken();
+  const cache = await mkdtemp(join(tmpdir(), 'openbridge-variants-'));
+  const completed = [
+    { type: 'assistant', id: 'msg_a', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'ok' }] },
+    { type: 'idle', outcome: 'idle' },
+  ];
+  const serve = makeServeFetch({ sessions: [1, 2, 3, 4].map((n) => ['ses_' + n, { polls: [completed] }]) });
+  const proxy = await startProxy({
+    providers: new Map([['opencode', provider]]),
+    defaultRoute: { provider: 'opencode', modelId: 'other' },
+    models,
+    contextTab: { tabToken: token },
+    stateEnv: { XDG_CACHE_HOME: cache },
+    recordStats: false,
+    readSessionModel: async () => null,
+    rememberSessionModel: (payload) => { saved.push(payload); return true; },
+    resolveModelContextInfo: async ({ modelId }) => { contexts.push(modelId); return { contextTokens: 32000 }; },
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: (args) => serveChat({ ...args, pollMs: 5, timeoutMs: 5000 }),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/model')) pins.push(JSON.parse(init.body).model);
+      return serve(url, init);
+    },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await rm(cache, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const catalog = (await request(proxy.port, { method: 'GET', path: '/v1/models' })).json().data;
+  assert.deepEqual(catalog.find((m) => m.id === base).variants, ['low', 'high', 'none']);
+  assert.ok(catalog.some((m) => m.id === base + '#high'));
+  const send = (model, settings = {}) => request(proxy.port, {
+    path: `/s/${token}/v1/messages`,
+    body: {
+      model,
+      max_tokens: 16,
+      ...(model === base + '#high' ? { metadata: { session_id: '00000000-0000-4000-8000-000000000001' } } : {}),
+      tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+      messages: [{ role: 'user', content: 'hi' }],
+      ...settings,
+    },
+  });
+  const invalid = await send(base + '#max');
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.raw, /low, high/);
+  assert.equal((await send(base + '#high', { output_config: { effort: 'low' } })).status, 200);
+  assert.equal(saved[0].model, base);
+  assert.equal(saved[0].modelId, 'iceman-free');
+  const status = async (model) => (await request(proxy.port, {
+    method: 'GET', path: `/s/${token}/openbridge/context?model=${encodeURIComponent(model)}`,
+  })).json().activeModel;
+  assert.equal((await status(base + '#high')).contextLimit, 32000);
+  assert.equal((await status(base)).variant, 'high');
+  assert.equal((await send(base, { output_config: { effort: 'low' } })).status, 200);
+  assert.equal((await status(base)).variant, 'low');
+  assert.equal((await send(base, { thinking: { type: 'disabled' } })).status, 200);
+  assert.equal((await status(base)).variant, 'none');
+  assert.equal((await send(base)).status, 200);
+  assert.equal((await status(base)).variant, undefined);
+  const pin = { id: 'iceman-free', providerID: 'opencode' };
+  assert.deepEqual(pins, [{ ...pin, variant: 'high' }, { ...pin, variant: 'low' }, { ...pin, variant: 'none' }, pin]);
+  assert.ok(contexts.length && contexts.every((id) => id === 'iceman-free'));
 });
 
 test('serve warns once per model about unsupported effort and thinking settings', async (t) => {

@@ -236,6 +236,18 @@ test('Codex MCP namespaces survive tool calls, streaming and follow-up history',
   }
 });
 
+test('Responses JSON keeps reasoning summaries between the surrounding text blocks', () => {
+  const content = [
+    { type: 'text', text: 'First' },
+    { type: 'text', text: ' part' },
+    { type: 'thinking', text: 'Summary' },
+    { type: 'text', text: 'Last' },
+  ];
+  const response = canonicalToOpenaiResponsesResponse({ content });
+  assert.deepEqual(response.output.map(item => item.type), ['message', 'reasoning', 'message']);
+  assert.deepEqual(openaiResponsesResponseToCanonical(response).content, content);
+});
+
 test('response round-trips preserve text, tool_use, and usage', () => {
   const anth = anthropicResponseToCanonical({
     id: 'msg_1',

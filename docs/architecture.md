@@ -50,6 +50,7 @@ and no API keys are copied or rewritten.
 | `src/spawn.js` | Cross-platform `spawn` helpers. Avoids `shell: true` with an args array (Node DEP0190 / command-injection hazard) and handles Windows `.cmd` shims through an explicit `cmd.exe /d /s /c` invocation. |
 | `src/ui.js` | Animated preflight, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
 | `src/banner.js` | Startup wordmark and bridge-arch banner rendering, ANSI color/depth handling, and non-TTY, CI and narrow-terminal fallbacks. |
+| `src/redact.js` | Masks URL credentials and key-like tokens in logs, error responses and `openbridge doctor` output, and bounds upstream error text. |
 | `src/version.js` | Reads the package version once, for the CLI and UI. |
 
 ## Startup sequence
@@ -177,10 +178,14 @@ For each request the proxy decides between:
    containing the bounded full conversation history, system instructions and
    (on the prompt-tag fallback) client tool definitions, auto-rejects unexpected
    OpenCode built-in tool permissions, and polls the terminal `idle` state.
-   The proxy logs a warning once per provider and model when a
-   request sets `output_config.effort` or `thinking`. The session uses
-   OpenCode's reasoning defaults. Only foreground requests can trigger a
-   terminal warning, and quiet mode suppresses it.
+   The proxy pins the base model and sends the selected variant separately.
+   Live `/api/model` variant arrays (`[{ id, settings }]`) and legacy
+   name-keyed maps are normalized into one internal variant map at catalog
+   ingestion, so downstream routing sees a single shape.
+   An explicit `#variant` takes priority over a matching effort level.
+   The proxy logs a warning once per provider and model for settings it
+   cannot apply. Only foreground requests can trigger a terminal warning,
+   and quiet mode suppresses it.
    Long prompts keep the newest user turn and capped instruction reminders;
    trailing system entries become separate capped reminders and oversized tool
    descriptions/schemas degrade before the user instruction is clipped.
@@ -491,7 +496,8 @@ suggesting Go unless the workspace is entitled.
   disable all ANSI output.
 - Once the interactive TUI owns the terminal, the proxy is put in quiet mode so
   no background log line can corrupt the screen.
-- `--verbose` writes routing and translation logs to stderr, never stdout.
+- `--verbose` writes routing and translation logs to stderr, never stdout. Log
+  lines are redacted by `src/redact.js` first.
 - `-p`/non-TTY mode prints a one-time authentication hint instead of animation.
 
 ## Child-process safety
@@ -599,6 +605,8 @@ client ──► ingress route ──► canonical request ──► backend ─
 - **`src/protocols/`** has one adapter per wire format: Anthropic Messages, OpenAI
   Chat, OpenAI Responses and Gemini. Each converts to and from one internal
   request and event shape, so a new format needs one adapter, not one per pair.
+  In non-streaming Responses output, adjacent text blocks share a message.
+  A reasoning summary or tool call ends that message so items stay in order.
 - **`src/backends/`** finds providers. HTTP backends are called directly. CLI
   backends (`claude-cli`, `codex`, `agy`) run the user's signed-in CLI as a model.
 - **`src/clients/`** sets each client's environment and arguments for one launch.

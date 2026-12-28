@@ -380,8 +380,20 @@ export function canonicalToOpenaiResponsesResponse(resp, servedModel = null, too
   const output = [];
   const textBlocks = [];
 
+  const flushText = () => {
+    if (!textBlocks.length) return;
+    output.push({
+      id: createResponseId('msg'),
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: textBlocks.splice(0),
+    });
+  };
+
   for (const part of resp.content || []) {
     if (part.type === 'thinking' && part.text) {
+      flushText();
       output.push({
         id: createResponseId('rs'),
         type: 'reasoning',
@@ -390,15 +402,7 @@ export function canonicalToOpenaiResponsesResponse(resp, servedModel = null, too
     } else if (part.type === 'text') {
       textBlocks.push({ type: 'output_text', text: part.text || '', annotations: [] });
     } else if (part.type === 'tool_use') {
-      if (textBlocks.length) {
-        output.push({
-          id: createResponseId('msg'),
-          type: 'message',
-          role: 'assistant',
-          status: 'completed',
-          content: textBlocks.splice(0),
-        });
-      }
+      flushText();
       output.push(toolCallItem({
         id: createResponseId('fc'),
         callId: normalizeToolCallId(part.id, 'openai-responses', output.length),
@@ -407,15 +411,10 @@ export function canonicalToOpenaiResponsesResponse(resp, servedModel = null, too
       }, toolNames));
     }
   }
-  if (textBlocks.length || !output.length) {
-    output.push({
-      id: createResponseId('msg'),
-      type: 'message',
-      role: 'assistant',
-      status: 'completed',
-      content: textBlocks.length ? textBlocks : [{ type: 'output_text', text: '', annotations: [] }],
-    });
+  if (!textBlocks.length && !output.length) {
+    textBlocks.push({ type: 'output_text', text: '', annotations: [] });
   }
+  flushText();
 
   const usage = normalizeCanonicalUsage(resp.usage);
   return {

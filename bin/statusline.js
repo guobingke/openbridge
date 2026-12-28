@@ -146,7 +146,8 @@ async function main() {
       : usage.utilizationPct ?? null;
     process.stdout.write(render({
       tabId: json.tabId || values.tab,
-      model: active.fullModelId || active.provider && active.modelId ? `${active.provider}/${active.modelId}` : model,
+      model: (active.provider && active.modelId ? `${active.provider}/${active.modelId}` : model) +
+        (active.variant ? `#${active.variant}` : ''),
       used,
       limit,
       pct,
