@@ -7,7 +7,7 @@
 // quirks of free-tier models.
 
 import http from 'node:http';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   formatQuotaResetText,
   isDirectlyCallableProtocol,
@@ -33,6 +33,7 @@ import { redactErrorText, redactSecrets, redactUrl } from './redact.js';
 import { isContextGuardEnabled, parseScopedPath, resolveContextReserve } from './context.js';
 import { resolveModelContextInfoFromModels } from './context-resolver.js';
 import { createContextTracker } from './context-tracker.js';
+import { constantTimeEqual, isJsonContentType, isLoopbackHostHeader } from './request-guards.js';
 import {
   createResponsesStateStore,
   dispatchUniversalRequest,
@@ -2485,40 +2486,6 @@ function modelRefForStatusQuery(opts, rawModel) {
     if (opts?.providers?.has?.(maybeProvider)) return { provider: maybeProvider, modelId: cleaned.slice(slash + 1) };
   }
   return { provider: opts?.defaultRoute?.provider || 'unknown', modelId: cleaned };
-}
-
-function isLoopbackHostHeader(hostHeader) {
-  if (!hostHeader) return true;
-  if (typeof hostHeader !== 'string') return false;
-  const trimmed = hostHeader.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(`http://${trimmed}`);
-    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
-    const hostname = parsed.hostname.toLowerCase();
-    return (
-      hostname === 'localhost' ||
-      hostname === '[::1]' ||
-      hostname === '::1' ||
-      /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(hostname)
-    );
-  } catch {
-    return false;
-  }
-}
-
-function isJsonContentType(contentType) {
-  if (typeof contentType !== 'string') return false;
-  const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
-  return mediaType === 'application/json';
-}
-
-function constantTimeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
 }
 
 function extractProxyAuthToken(req, url = null) {
@@ -5316,7 +5283,7 @@ export function startProxy(opts) {
         : Promise.resolve('');
       serveState.starting = bridgeReady
         .then((bridgeUrl) =>
-          startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log, ...(bridgeUrl ? { bridgeUrl } : {}) }),
+          startServerImpl({ binary: opts?.opencodeBinary, signal: controller.signal, log, ...(bridgeUrl ? { bridgeUrl, bridgeToken: serveToolBridge.token } : {}) }),
         )
         .then((server) => {
           // `proxy.close()` (or a newer invalidation) landed while the child was

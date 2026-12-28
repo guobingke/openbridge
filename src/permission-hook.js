@@ -14,6 +14,7 @@ const ALLOW_BINARIES = new Set([
   'ls', 'dir', 'pwd', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg',
   'find', 'which', 'where', 'echo', 'printf', 'test', 'true', 'false',
   'stat', 'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr',
+  'readlink', 'realpath', 'dirname', 'basename', 'uname', 'date',
   'node', 'nodejs', 'npm', 'npx', 'pnpm', 'yarn', 'tsc', 'eslint', 'prettier',
   'vite', 'jest', 'vitest', 'pytest', 'python', 'python3', 'py', 'pip', 'pip3',
   'cargo', 'go', 'make', 'dotnet', 'git', 'curl',
@@ -21,8 +22,11 @@ const ALLOW_BINARIES = new Set([
 
 const SAFE_GIT_SUBCOMMANDS = new Set([
   'status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'grep',
-  'blame', 'tag', 'remote', 'stash', 'add', 'commit', 'fetch', 'pull', 'merge',
-  'checkout', 'switch', 'restore',
+  'blame', 'annotate', 'tag', 'remote', 'stash', 'add', 'commit', 'fetch',
+  'pull', 'merge', 'checkout', 'switch', 'restore',
+  'check-ignore', 'check-attr', 'describe', 'shortlog', 'ls-tree', 'cat-file',
+  'name-rev', 'merge-base', 'rev-list', 'show-ref', 'symbolic-ref',
+  'for-each-ref', 'version', 'reflog', 'worktree', 'submodule', 'config',
 ]);
 
 const SAFE_PYTHON_MODULES = new Set([
@@ -264,12 +268,18 @@ function findstrDecision(args, cwd, workspaceRoot, readRoots = [workspaceRoot]) 
   return allow('Read-only findstr inspection.');
 }
 
+function isFdRedirect(token) {
+  const value = String(token || '').trim();
+  return /^[12]?>\/dev\/null$/i.test(value) || /^\d?>&\d+$/.test(value);
+}
+
 function findDecision(args, cwd, readRoots) {
   if (args.some((arg) => /^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)$/i.test(arg))) {
     return ask('find actions that execute or write require approval.');
   }
   const paths = [];
   for (const arg of args) {
+    if (isFdRedirect(arg)) continue;
     if (arg === '!' || arg === '(' || arg === ')') continue;
     if (arg.startsWith('-')) break;
     paths.push(arg);
@@ -287,14 +297,19 @@ function readOnlyPathDecision(binary, args, cwd, readRoots) {
   const pathBinaries = new Set([
     'ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'stat',
     'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr',
+    'readlink', 'realpath',
   ]);
   if (!pathBinaries.has(binary)) return null;
   const positional = [];
   let skipNext = false;
-  const valueFlags = new Set(['-n', '-c', '-m', '-e', '-f', '-A', '-B', '-C', '-d', '-k', '-o', '--regexp', '--file', '--max-count', '--include', '--exclude', '--ignore']);
+  const isGrepLike = binary === 'grep' || binary === 'rg';
+  const valueFlags = isGrepLike
+    ? new Set(['-n', '-c', '-m', '-e', '-f', '-A', '-B', '-C', '-d', '-k', '-o', '--regexp', '--file', '--max-count', '--include', '--exclude', '--ignore'])
+    : new Set(['-n', '-c', '-m', '-e', '-A', '-B', '-C', '-d', '-k', '-o', '--regexp', '--file', '--max-count', '--include', '--exclude', '--ignore']);
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (skipNext) { skipNext = false; continue; }
+    if (isFdRedirect(arg)) continue;
     if (arg === '-') continue;
     if (arg.startsWith('-')) {
       if (valueFlags.has(arg)) skipNext = true;
@@ -302,7 +317,6 @@ function readOnlyPathDecision(binary, args, cwd, readRoots) {
     }
     positional.push(arg);
   }
-  const isGrepLike = binary === 'grep' || binary === 'rg';
   const paths = isGrepLike ? positional.slice(1) : positional;
   for (const candidate of paths) {
     if (!resolveWithinReadRoots(readRoots, cwd, candidate)) {
@@ -411,11 +425,28 @@ function baseBinary(token) {
   return parts[parts.length - 1].toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
 }
 
-function gitDecision(tokens) {
+function gitDecision(tokens, cwd = process.cwd(), workspaceRoot = cwd) {
   let i = 1;
-  while (i < tokens.length && tokens[i].startsWith('-')) i += 1;
+  while (i < tokens.length && tokens[i].startsWith('-')) {
+    const opt = tokens[i];
+    if (opt === '--version' || opt === '-v' || opt === '--help' || opt === '-h') {
+      return allow(`git ${opt} is read-only inspection.`);
+    }
+    if (opt === '-C') {
+      const targetDir = tokens[i + 1];
+      if (!targetDir || !resolveWithinRoot(workspaceRoot, cwd, targetDir) || isSecretPath(resolveWithinRoot(workspaceRoot, cwd, targetDir))) {
+        return ask('git -C outside the workspace requires approval.');
+      }
+      i += 2;
+      continue;
+    }
+    if (opt === '-c') {
+      return ask('git -c configuration overrides require approval.');
+    }
+    i += 1;
+  }
   const sub = String(tokens[i] || '').toLowerCase();
-  const args = tokens.slice(i + 1);
+  const args = tokens.slice(i + 1).filter((arg) => !isFdRedirect(arg));
   const rest = args.join(' ');
   if (!SAFE_GIT_SUBCOMMANDS.has(sub)) {
     return ask(`OpenBridge auto-safe policy requires approval for git ${sub || 'command'}.`);
@@ -438,6 +469,22 @@ function gitDecision(tokens) {
   }
   if (sub === 'tag' && args.length && !/(?:^|\s)(?:-l|--list)\b/.test(rest)) {
     return ask('Creating or deleting git tags requires approval.');
+  }
+  if (sub === 'reflog' && args.some((a) => /^(?:expire|delete)$/i.test(a))) {
+    return ask('Mutating git reflog operations require approval.');
+  }
+  if (sub === 'worktree' && String(args[0] || '').toLowerCase() !== 'list') {
+    return ask('Only git worktree list is auto-approved.');
+  }
+  if (sub === 'submodule' && String(args[0] || '').toLowerCase() !== 'status') {
+    return ask('Only git submodule status is auto-approved.');
+  }
+  if (sub === 'config') {
+    const readOnlyFlag = args.some((a) => /^(?:-l|--list|--get|--get-all|--get-regexp|--get-urlmatch)$/.test(a));
+    const mutatingFlag = args.some((a) => /^(?:--add|--replace-all|--unset|--unset-all|--remove-section|--rename-section|--edit|-e|--write)$/.test(a));
+    if (!readOnlyFlag || mutatingFlag) {
+      return ask('Only read-only git config inspection is auto-approved.');
+    }
   }
   if (sub === 'restore') {
     if (!args.includes('--staged') || args.includes('--worktree')) {
@@ -602,7 +649,7 @@ function bashDecision(payload) {
     const inline = inlineCodeDecision(binary, args);
     if (inline) return inline;
     if (binary === 'git') {
-      const decision = gitDecision(tokens.slice(index));
+      const decision = gitDecision(tokens.slice(index), currentCwd, workspaceRoot);
       if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
       continue;
     }
@@ -611,7 +658,7 @@ function bashDecision(payload) {
       if (decision.hookSpecificOutput.permissionDecision !== 'allow') return decision;
       continue;
     }
-    if (['ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'stat', 'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr'].includes(binary)) {
+    if (['ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'stat', 'du', 'df', 'file', 'diff', 'comm', 'sort', 'uniq', 'cut', 'tr', 'readlink', 'realpath'].includes(binary)) {
       const readOnlyDecision = readOnlyPathDecision(binary, args, currentCwd, readRoots);
       if (readOnlyDecision) return readOnlyDecision;
     }

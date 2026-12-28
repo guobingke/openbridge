@@ -9,7 +9,7 @@ import { spawnSafe, spawnSyncSafe } from './spawn.js';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Locate the claude executable. Returns null when not installed. */
@@ -624,6 +624,93 @@ export function autoModeCompatibilityWarning({ model = '', anthropicNative = fal
   return `Auto Mode safety checks are unavailable on ${label} (requires a Claude model on a native Anthropic provider); use shift+tab (accept edits) or --permission-mode acceptEdits for unattended tool runs. Switching /model mid-session to a non-Claude/non-native route cannot enable Auto Mode`;
 }
 
+export const OPENBRIDGE_PROJECT_CONFIG_NAMES = ['openbridge.json', '.openbridge.json'];
+
+/**
+ * Discover and read an optional project-level OpenBridge config file
+ * (`openbridge.json` or `.openbridge.json`).
+ *
+ * Inside a git repo, walks upward from `cwd` and stops at the nearest `.git`
+ * root so an unrelated parent config outside the repo is never picked up.
+ * Outside a git repo, checks only `cwd`.
+ */
+export function readOpenBridgeProjectConfig({ cwd = process.cwd() } = {}) {
+  const empty = { path: null, exists: false, error: null, permissionMode: null, allowedTools: [] };
+  let start;
+  try {
+    start = resolve(cwd || process.cwd());
+  } catch {
+    return empty;
+  }
+  const hasGitAt = (dir) => {
+    try {
+      return existsSync(join(dir, '.git'));
+    } catch {
+      return false;
+    }
+  };
+  let repoRoot = null;
+  let cursor = start;
+  for (;;) {
+    if (hasGitAt(cursor)) {
+      repoRoot = cursor;
+      break;
+    }
+    const parent = dirname(cursor);
+    if (!parent || parent === cursor) break;
+    cursor = parent;
+  }
+  const dirs = [];
+  cursor = start;
+  for (;;) {
+    dirs.push(cursor);
+    if (!repoRoot || cursor === repoRoot) break;
+    const parent = dirname(cursor);
+    if (!parent || parent === cursor) break;
+    cursor = parent;
+  }
+  let foundPath = null;
+  for (const dir of dirs) {
+    for (const name of OPENBRIDGE_PROJECT_CONFIG_NAMES) {
+      const candidate = join(dir, name);
+      try {
+        if (existsSync(candidate) && statSync(candidate).isFile()) {
+          foundPath = candidate;
+          break;
+        }
+      } catch {
+        /* ignore unreadable candidate */
+      }
+    }
+    if (foundPath) break;
+  }
+  if (!foundPath) return empty;
+  let parsed;
+  try {
+    parsed = safeParseObject(readFileSync(foundPath, 'utf8'));
+  } catch (err) {
+    return { ...empty, path: foundPath, exists: true, error: err?.message || String(err) };
+  }
+  if (!parsed) {
+    return { ...empty, path: foundPath, exists: true, error: 'must be a valid JSON object' };
+  }
+  let permissionMode = null;
+  if (parsed.permissionMode !== undefined && parsed.permissionMode !== null) {
+    if (typeof parsed.permissionMode !== 'string') {
+      return { ...empty, path: foundPath, exists: true, error: 'permissionMode must be a string' };
+    }
+    permissionMode = parsed.permissionMode.trim() || null;
+  }
+  let allowedTools = [];
+  if (parsed.allowedTools !== undefined && parsed.allowedTools !== null) {
+    if (!Array.isArray(parsed.allowedTools) && typeof parsed.allowedTools !== 'string') {
+      return { ...empty, path: foundPath, exists: true, error: 'allowedTools must be an array of strings or a string' };
+    }
+    allowedTools = parseClaudeAllowedTools(parsed.allowedTools);
+  }
+  return { path: foundPath, exists: true, error: null, permissionMode, allowedTools };
+}
+
 /**
  * Resolve the per-launch permission profile for a Claude child process.
  *
@@ -631,7 +718,8 @@ export function autoModeCompatibilityWarning({ model = '', anthropicNative = fal
  * check, so they default to `acceptEdits` in OpenBridge's isolated `--settings`
  * file. That avoids Auto Mode approval prompts without ever silently enabling
  * `bypassPermissions` or mutating the user's own Claude settings. Native
- * Claude launches are left untouched unless the user explicitly opts in.
+ * Claude launches are left untouched unless the user explicitly opts in via
+ * CLI flags, env vars, or a project-level `openbridge.json` / `.openbridge.json`.
  */
 export function resolveClaudePermissionProfile({
   model = '',
@@ -642,23 +730,30 @@ export function resolveClaudePermissionProfile({
   env = {},
   permissionMode = null,
   allowedTools = [],
+  projectConfig = null,
 } = {}) {
   const supportsAutoMode = claudeRouteSupportsAutoMode({ model, anthropicNative, viaServe, protocol });
-  const explicitRaw = permissionMode ?? env?.OPENBRIDGE_PERMISSION_MODE ?? null;
+  const envModeRaw = typeof env?.OPENBRIDGE_PERMISSION_MODE === 'string' ? env.OPENBRIDGE_PERMISSION_MODE.trim() || null : null;
+  const projectModeRaw = typeof projectConfig?.permissionMode === 'string' ? projectConfig.permissionMode.trim() || null : null;
+  const explicitRaw = permissionMode ?? envModeRaw ?? projectModeRaw ?? null;
   const explicitMode = normalizeClaudePermissionMode(explicitRaw);
   const invalidMode = explicitRaw && !explicitMode ? String(explicitRaw).trim() : null;
-  const allow = [...new Set([
-    ...parseClaudeAllowedTools(env?.OPENBRIDGE_ALLOWED_TOOLS),
-    ...parseClaudeAllowedTools(allowedTools),
-  ])];
+  const flagAllow = parseClaudeAllowedTools(allowedTools);
+  const envAllow = parseClaudeAllowedTools(env?.OPENBRIDGE_ALLOWED_TOOLS);
+  const projectAllow = parseClaudeAllowedTools(projectConfig?.allowedTools);
+  const allow = [...new Set([...projectAllow, ...envAllow, ...flagAllow])];
   const claudeArgsSetMode = hasPermissionModeFlag(claudeArgs) || hasBypassPermissionsFlag(claudeArgs);
   const explicitRequested = Boolean(explicitMode || allow.length);
   const explicitManual = explicitMode === 'default' || explicitMode === 'manual';
   const explicitAutoSafe = explicitMode === 'auto-safe';
   const claudeArgsMode = permissionModeFromArgs(claudeArgs);
-  const bypassPermissions = explicitMode === 'bypassPermissions' ||
-    hasBypassPermissionsFlag(claudeArgs) ||
-    claudeArgsMode === 'bypassPermissions';
+  const bypassPermissions = claudeArgsSetMode
+    ? (hasBypassPermissionsFlag(claudeArgs) || claudeArgsMode === 'bypassPermissions')
+    : explicitMode === 'bypassPermissions';
+  const hasFlag = Boolean(permissionMode || flagAllow.length);
+  const hasEnv = Boolean(envModeRaw || envAllow.length);
+  const hasProject = Boolean(projectModeRaw || projectAllow.length);
+  const source = hasFlag ? 'flag' : hasEnv ? 'env' : hasProject ? 'project-config' : 'safe-default';
 
   if (supportsAutoMode && !explicitRequested && !claudeArgsSetMode) {
     return {
@@ -691,10 +786,15 @@ export function resolveClaudePermissionProfile({
 
   // Non-Claude/native-unavailable launches default to the safe hands-free profile:
   // acceptEdits plus the bundled PreToolUse policy hook, with native Auto Mode
-  // explicitly disabled. Explicit manual/default or bypass modes stay distinct.
+  // explicitly disabled. Explicit `auto` on non-Claude lanes maps to `auto-safe`
+  // because the proxy drops `safeguards` and `anthropic-beta` on those lanes.
+  // Explicit manual/default or bypass modes stay distinct.
+  const explicitAuto = explicitMode === 'auto';
   const autoSafe = !supportsAutoMode && !explicitManual && !bypassPermissions &&
-    (!explicitMode || explicitMode === 'acceptEdits' || explicitAutoSafe);
-  const defaultMode = explicitAutoSafe ? 'acceptEdits' : (explicitMode || (autoSafe ? 'acceptEdits' : null));
+    (!explicitMode || explicitMode === 'acceptEdits' || explicitAutoSafe || explicitAuto);
+  const defaultMode = (explicitAutoSafe || explicitAuto) && !supportsAutoMode
+    ? 'acceptEdits'
+    : (explicitMode || (autoSafe ? 'acceptEdits' : null));
   const permissions = {};
   if (defaultMode) permissions.defaultMode = defaultMode;
   if (autoSafe) permissions.disableAutoMode = 'disable';
@@ -714,9 +814,7 @@ export function resolveClaudePermissionProfile({
     bypassPermissions,
     hookAttached: autoSafe,
     modeLabel: autoSafe ? 'auto-safe' : bypassPermissions ? 'bypassPermissions' : explicitManual ? 'manual' : defaultMode || 'normal',
-    source: explicitRequested
-      ? (permissionMode ? 'flag' : 'env')
-      : 'safe-default',
+    source,
     invalidMode,
   };
 }

@@ -66,6 +66,7 @@ src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/protocols/           Anthropic, OpenAI Chat, OpenAI Responses and Gemini adapters around one internal format
 src/backends/            providers for `--source`: signed-in CLIs, API keys, local servers
 src/clients/             launchers for Codex, Antigravity, OpenCode, Gemini CLI and Aider
+src/request-guards.js    Host, content-type and token checks for local servers
 src/spawn.js             safe cross-platform spawning (no shell:true + args)
 src/ui.js                preflight UI, summary panel, color/TTY degradation
 src/banner.js            startup wordmark/arch banner and ANSI color/depth fallbacks

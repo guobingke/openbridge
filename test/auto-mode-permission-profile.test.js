@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { parseCli } from '../bin/cli.js';
+import { parseCli, withRequestedPermissions } from '../bin/cli.js';
 import {
   autoModeCompatibilityWarning,
   claudeRouteSupportsAutoMode,
@@ -21,6 +21,7 @@ import {
   normalizeClaudePermissionMode,
   parseClaudeAllowedTools,
   readCustomSettingsValue,
+  readOpenBridgeProjectConfig,
   resolveClaudePermissionProfile,
   stripSettingsFlag,
   withPermissionModeArg,
@@ -66,6 +67,40 @@ test('native Claude launch permission profile is unchanged by default', () => {
   assert.equal(profile.settings, null);
   assert.equal(profile.defaultMode, null);
   assert.equal(profile.bypassPermissions, false);
+});
+
+test('explicit auto mode on non-Claude BYOK routes activates auto-safe hook policy while manual stays distinct', () => {
+  for (const model of ['claude-code/nvidia/google/gemma-3-12b-it', 'console-freepi/deepseek-v4.1-flash']) {
+    const profile = resolveClaudePermissionProfile({
+      model,
+      anthropicNative: false,
+      viaServe: false,
+      protocol: 'openai-chat',
+      env: {},
+      permissionMode: 'auto',
+    });
+    assert.equal(profile.supportsAutoMode, false);
+    assert.equal(profile.active, true);
+    assert.equal(profile.defaultMode, 'acceptEdits');
+    assert.equal(profile.modeLabel, 'auto-safe');
+    assert.equal(profile.hookAttached, true);
+    assert.equal(profile.bypassPermissions, false);
+    assert.deepEqual(profile.settings.permissions, { defaultMode: 'acceptEdits', disableAutoMode: 'disable' });
+    assert.ok(profile.settings.hooks.PreToolUse[0].hooks[0].command.includes('permission-hook.js'));
+
+    const manual = resolveClaudePermissionProfile({
+      model,
+      anthropicNative: false,
+      viaServe: false,
+      protocol: 'openai-chat',
+      env: {},
+      permissionMode: 'manual',
+    });
+    assert.equal(manual.modeLabel, 'manual');
+    assert.equal(manual.hookAttached, false);
+    assert.equal(manual.defaultMode, 'manual');
+    assert.deepEqual(manual.settings, { permissions: { defaultMode: 'manual' } });
+  }
 });
 
 test('explicit permission mode, allow rules, and bypass opt-ins are applied and validated', () => {
@@ -330,7 +365,7 @@ test('CLI launch seeds non-Claude isolated settings with acceptEdits and preserv
     timeout: 60000,
   });
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stderr, /launch permissions use acceptEdits/i);
+  assert.match(run.stderr, /auto-safe hook active, launch permissions use acceptEdits/i);
   const args = JSON.parse(await readFile(argsFile, 'utf8'));
   assert.ok(args.includes('--settings'));
   assert.equal(args.includes('--permission-mode'), false, 'isolated settings carry the default, not a competing CLI flag');
@@ -387,4 +422,243 @@ test('CLI launch seeds non-Claude isolated settings with acceptEdits and preserv
   );
   assert.equal(badRun.status, 0, badRun.stderr);
   assert.match(badRun.stderr, /custom --settings could not be parsed/i);
+});
+
+test('readOpenBridgeProjectConfig discovers openbridge.json / .openbridge.json up to .git root and validates fields', async (t) => {
+  const outer = await mkdtemp(join(tmpdir(), 'ob-proj-cfg-'));
+  t.after(() => rm(outer, { recursive: true, force: true }));
+  const repo = join(outer, 'repo');
+  const sub = join(repo, 'packages', 'app');
+  const nonRepo = join(outer, 'non-repo');
+  const nonRepoSub = join(nonRepo, 'nested');
+  await mkdir(join(repo, '.git'), { recursive: true });
+  await mkdir(sub, { recursive: true });
+  await mkdir(nonRepoSub, { recursive: true });
+
+  // Outer config outside the git repo must NOT be picked up.
+  await writeFile(join(outer, 'openbridge.json'), JSON.stringify({ permissionMode: 'bypassPermissions' }));
+  assert.equal(readOpenBridgeProjectConfig({ cwd: repo }).exists, false);
+  assert.equal(readOpenBridgeProjectConfig({ cwd: nonRepoSub }).exists, false);
+
+  // .openbridge.json at repo root is discovered from nested subdirectory.
+  await writeFile(
+    join(repo, '.openbridge.json'),
+    '\uFEFF' + JSON.stringify({ permissionMode: 'bypassPermissions', allowedTools: ['Bash(npm test:*)'] }),
+  );
+  const dotCfg = readOpenBridgeProjectConfig({ cwd: sub });
+  assert.equal(dotCfg.exists, true);
+  assert.equal(dotCfg.error, null);
+  assert.equal(dotCfg.path, join(repo, '.openbridge.json'));
+  assert.equal(dotCfg.permissionMode, 'bypassPermissions');
+  assert.deepEqual(dotCfg.allowedTools, ['Bash(npm test:*)']);
+
+  // openbridge.json in cwd takes precedence over .openbridge.json in parent.
+  await writeFile(join(sub, 'openbridge.json'), JSON.stringify({ permissionMode: 'manual' }));
+  const subCfg = readOpenBridgeProjectConfig({ cwd: sub });
+  assert.equal(subCfg.path, join(sub, 'openbridge.json'));
+  assert.equal(subCfg.permissionMode, 'manual');
+
+  // Precedence: Claude args > OpenBridge flag > env > project config > default; allowedTools merge.
+  const fromProject = resolveClaudePermissionProfile({ ...NON_NATIVE, projectConfig: dotCfg });
+  assert.equal(fromProject.source, 'project-config');
+  assert.equal(fromProject.modeLabel, 'bypassPermissions');
+  assert.equal(fromProject.bypassPermissions, true);
+  assert.equal(fromProject.hookAttached, false);
+  assert.deepEqual(fromProject.settings, {
+    permissions: { defaultMode: 'bypassPermissions', allow: ['Bash(npm test:*)'] },
+  });
+
+  // Project config also applies to native Claude lanes when explicitly set.
+  const nativeProject = resolveClaudePermissionProfile({ ...NATIVE, projectConfig: dotCfg });
+  assert.equal(nativeProject.source, 'project-config');
+  assert.equal(nativeProject.bypassPermissions, true);
+  assert.equal(nativeProject.active, true);
+
+  // Env overrides project config mode and merges allowedTools.
+  const fromEnv = resolveClaudePermissionProfile({
+    ...NON_NATIVE,
+    env: { OPENBRIDGE_PERMISSION_MODE: 'manual', OPENBRIDGE_ALLOWED_TOOLS: 'Read' },
+    projectConfig: dotCfg,
+  });
+  assert.equal(fromEnv.source, 'env');
+  assert.equal(fromEnv.modeLabel, 'manual');
+  assert.equal(fromEnv.hookAttached, false);
+  assert.deepEqual(fromEnv.allow, ['Bash(npm test:*)', 'Read']);
+
+  // Empty env string does not mask project config.
+  const emptyEnv = resolveClaudePermissionProfile({
+    ...NON_NATIVE,
+    env: { OPENBRIDGE_PERMISSION_MODE: '   ' },
+    projectConfig: dotCfg,
+  });
+  assert.equal(emptyEnv.source, 'project-config');
+  assert.equal(emptyEnv.modeLabel, 'bypassPermissions');
+
+  // Flag overrides env and project config.
+  const fromFlag = resolveClaudePermissionProfile({
+    ...NON_NATIVE,
+    env: { OPENBRIDGE_PERMISSION_MODE: 'manual' },
+    permissionMode: 'plan',
+    allowedTools: ['Edit'],
+    projectConfig: dotCfg,
+  });
+  assert.equal(fromFlag.source, 'flag');
+  assert.equal(fromFlag.defaultMode, 'plan');
+  assert.deepEqual(fromFlag.allow, ['Bash(npm test:*)', 'Edit']);
+
+  // Claude CLI args still take precedence over project config.
+  const fromClaudeArgs = resolveClaudePermissionProfile({
+    ...NON_NATIVE,
+    claudeArgs: ['--permission-mode', 'manual'],
+    projectConfig: dotCfg,
+  });
+  assert.equal(fromClaudeArgs.source, 'claude-args');
+  assert.equal(fromClaudeArgs.bypassPermissions, false);
+
+  // --source Claude helper applies project config automatically.
+  const sourced = withRequestedPermissions(['-p', 'hi'], { model: 'agy/default', cwd: repo, env: {} });
+  assert.ok(sourced.args.includes('--settings'));
+  const sourcedSettings = JSON.parse(sourced.args[sourced.args.indexOf('--settings') + 1]);
+  assert.deepEqual(sourcedSettings.permissions, {
+    defaultMode: 'bypassPermissions',
+    allow: ['Bash(npm test:*)'],
+  });
+  assert.ok(sourced.args.includes('bypassPermissions'));
+
+  // Malformed JSON and wrong field types report explicit errors.
+  const badDir = join(outer, 'bad');
+  await mkdir(badDir, { recursive: true });
+  await writeFile(join(badDir, 'openbridge.json'), '{not json');
+  assert.match(readOpenBridgeProjectConfig({ cwd: badDir }).error, /valid JSON object/);
+  await writeFile(join(badDir, 'openbridge.json'), JSON.stringify({ permissionMode: true }));
+  assert.match(readOpenBridgeProjectConfig({ cwd: badDir }).error, /permissionMode must be a string/);
+  await writeFile(join(badDir, 'openbridge.json'), JSON.stringify({ allowedTools: 123 }));
+  assert.match(readOpenBridgeProjectConfig({ cwd: badDir }).error, /allowedTools must be/);
+});
+
+test('CLI launch automatically applies project openbridge.json permissions and warns on invalid config', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'ob-proj-cli-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const binDir = join(home, 'bin');
+  const dataHome = join(home, 'data');
+  const configHome = join(home, 'config');
+  const cacheHome = join(home, 'cache');
+  const projectDir = join(home, 'project');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(dataHome, 'opencode'), { recursive: true });
+  await mkdir(join(configHome, 'opencode'), { recursive: true });
+  await mkdir(join(projectDir, '.git'), { recursive: true });
+  await writeFile(
+    join(dataHome, 'opencode', 'auth.json'),
+    JSON.stringify({ opencode: { type: 'api', key: 'oc_test_key_1234567890' } }),
+  );
+  await writeFile(
+    join(configHome, 'opencode', 'opencode.json'),
+    JSON.stringify({ model: 'opencode/big-pickle' }),
+  );
+  const opencodeJs = join(home, 'fake-opencode.mjs');
+  await writeFile(
+    opencodeJs,
+    [
+      "const args = process.argv.slice(2);",
+      "if (args.includes('--version')) { console.log('2.5.1'); process.exit(0); }",
+      "if (args[0] === 'models') { console.log('opencode/big-pickle'); process.exit(0); }",
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const claudeJs = join(home, 'fake-claude.mjs');
+  await writeFile(
+    claudeJs,
+    [
+      "import { readFileSync, writeFileSync } from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      'const si = args.indexOf("--settings");',
+      'if (si >= 0 && args[si + 1] && process.env.FAKE_CLAUDE_SETTINGS_COPY) {',
+      '  writeFileSync(process.env.FAKE_CLAUDE_SETTINGS_COPY, readFileSync(args[si + 1], "utf8"));',
+      '}',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const writeShim = async (name, jsPath) => {
+    if (process.platform === 'win32') {
+      const shim = join(binDir, `${name}.cmd`);
+      await writeFile(shim, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`);
+      return shim;
+    }
+    const shim = join(binDir, name);
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`);
+    await chmod(shim, 0o755);
+    return shim;
+  };
+  await writeShim('opencode', opencodeJs);
+  const claudeShim = await writeShim('claude', claudeJs);
+  const settingsCopy = join(home, 'settings-copy.json');
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'appdata'),
+    LOCALAPPDATA: join(home, 'local'),
+    XDG_DATA_HOME: dataHome,
+    XDG_CONFIG_HOME: configHome,
+    XDG_CACHE_HOME: cacheHome,
+    PATH: `${binDir}${delimiter}${process.env.PATH || ''}`,
+    PATHEXT: process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
+    CLAUDE_PATH: claudeShim,
+    OPENBRIDGE_OFFLINE: '1',
+    OPENBRIDGE_LIVE_CATALOG: '0',
+    FAKE_CLAUDE_SETTINGS_COPY: settingsCopy,
+  };
+
+  // Autonomous mode from openbridge.json disables the hook and sets bypassPermissions.
+  await writeFile(
+    join(projectDir, 'openbridge.json'),
+    JSON.stringify({ permissionMode: 'bypassPermissions', allowedTools: ['Bash(npm test:*)'] }),
+  );
+  const autoRun = spawnSync(process.execPath, [CLI, 'claude', '-p', 'hi'], {
+    cwd: projectDir,
+    env,
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(autoRun.status, 0, autoRun.stderr);
+  assert.match(autoRun.stderr, /bypassPermissions.*from openbridge\.json/i);
+  assert.match(autoRun.stderr, /not used \(bypassPermissions active\)/i);
+  const autoSettings = JSON.parse(await readFile(settingsCopy, 'utf8'));
+  assert.deepEqual(autoSettings.permissions, {
+    defaultMode: 'bypassPermissions',
+    allow: ['Bash(npm test:*)'],
+  });
+  assert.equal(autoSettings.hooks, undefined);
+
+  // Explicit CLI flag overrides project config back to manual mode.
+  const manualOverride = spawnSync(
+    process.execPath,
+    [CLI, '--permission-mode', 'manual', 'claude', '-p', 'hi'],
+    { cwd: projectDir, env, encoding: 'utf8', timeout: 60000 },
+  );
+  assert.equal(manualOverride.status, 0, manualOverride.stderr);
+  const manualSettings = JSON.parse(await readFile(settingsCopy, 'utf8'));
+  assert.deepEqual(manualSettings.permissions, {
+    defaultMode: 'manual',
+    allow: ['Bash(npm test:*)'],
+  });
+  assert.equal(manualSettings.hooks, undefined);
+
+  // Malformed openbridge.json emits warning and falls back to auto-safe.
+  await writeFile(join(projectDir, 'openbridge.json'), '{bad json');
+  const badRun = spawnSync(process.execPath, [CLI, 'claude', '-p', 'hi'], {
+    cwd: projectDir,
+    env,
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(badRun.status, 0, badRun.stderr);
+  assert.match(badRun.stderr, /ignoring invalid project config/i);
+  const fallbackSettings = JSON.parse(await readFile(settingsCopy, 'utf8'));
+  assert.deepEqual(fallbackSettings.permissions, {
+    defaultMode: 'acceptEdits',
+    disableAutoMode: 'disable',
+  });
+  assert.ok(fallbackSettings.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command.includes('permission-hook.js'));
 });

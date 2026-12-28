@@ -21,7 +21,7 @@ function initializeBody(totalBytes) {
   return body;
 }
 
-function rawPost(url, body) {
+function rawPost(bridge, body) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (outcome) => {
@@ -30,7 +30,7 @@ function rawPost(url, body) {
         resolve(outcome);
       }
     };
-    const req = http.request(url, { method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+    const req = http.request(bridge.url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` } }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => finish({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
@@ -41,18 +41,18 @@ function rawPost(url, body) {
   });
 }
 
-const post = (url, body) =>
-  fetch(url, {
+const post = (bridge, body) =>
+  fetch(bridge.url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bridge.token}` },
     body,
   });
 
 test('serve tool bridge negotiates only its supported protocol', async (t) => {
   const bridge = createServeToolBridge();
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
-  const rpc = (value) => post(url, JSON.stringify(value));
+  const rpc = (value) => post(bridge, JSON.stringify(value));
   for (const version of ['2025-11-25', '2099-01-01']) {
     const response = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: version } });
     assert.equal((await response.json()).result.protocolVersion, '2025-11-25');
@@ -61,11 +61,11 @@ test('serve tool bridge negotiates only its supported protocol', async (t) => {
 
 test('serve tool bridge rejects batches without dispatch', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 100 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   bridge.registerSession('s', { tools: [{ name: 'Bash' }], onToolCall: (call) => calls.push(call) });
-  const rpc = (value) => post(url, JSON.stringify(value));
+  const rpc = (value) => post(bridge, JSON.stringify(value));
   for (const batch of [[], [{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 's' } } }]]) {
     const response = await rpc(batch);
     assert.equal((await response.json()).error.code, -32600);
@@ -77,13 +77,13 @@ test('serve tool bridge rejects batches without dispatch', async (t) => {
 
 test('serve tool bridge rejects invalid arguments without dispatch and accepts JSON objects', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 100 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   let resolveCall;
   const delivered = new Promise((resolve) => { resolveCall = resolve; });
   const detach = bridge.registerSession('s', { tools: [{ name: 'Bash' }], onToolCall: (call) => { calls.push(call); resolveCall(); } });
-  const rpc = (args) => post(url, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'Bash', arguments: args, _meta: { 'ai.opencode/sessionID': 's' } } }));
+  const rpc = (args) => post(bridge, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'Bash', arguments: args, _meta: { 'ai.opencode/sessionID': 's' } } }));
   for (const args of [null, [], 12, '{bad', '[1]']) {
     const response = await rpc(args);
     assert.equal((await response.json()).result.isError, true);
@@ -108,10 +108,10 @@ test('serve tool tags reject invalid arguments and accept JSON objects', () => {
 
 test('serve tool bridge: initialize reports the package version as the server version', async (t) => {
   const bridge = createServeToolBridge();
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
 
-  const res = await post(url, JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25' } }));
+  const res = await post(bridge, JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25' } }));
   assert.equal(res.status, 200);
   const json = await res.json();
   assert.deepEqual(json.result.serverInfo, { name: 'openbridge', version: PACKAGE_VERSION });
@@ -121,7 +121,7 @@ test('serve tool bridge: the returned API exposes no internal session map', asyn
   const bridge = createServeToolBridge();
   t.after(() => bridge.close());
 
-  assert.deepEqual(Object.keys(bridge).sort(), ['close', 'ensureStarted', 'hasTools', 'registerSession', 'url']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['close', 'ensureStarted', 'hasTools', 'registerSession', 'token', 'url']);
   assert.equal('_sessions' in bridge, false);
 });
 
@@ -132,18 +132,18 @@ test('serve tool bridge: named limits keep the previous values', () => {
 
 test('serve tool bridge: an RPC body at the cap is served and one byte over is rejected', async (t) => {
   const bridge = createServeToolBridge();
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
 
-  const atCap = await post(url, initializeBody(MAX_RPC_BODY_BYTES));
+  const atCap = await post(bridge, initializeBody(MAX_RPC_BODY_BYTES));
   assert.equal(atCap.status, 200);
   assert.equal((await atCap.json()).result.serverInfo.name, 'openbridge');
 
-  const overCap = await rawPost(url, initializeBody(MAX_RPC_BODY_BYTES + 1));
+  const overCap = await rawPost(bridge, initializeBody(MAX_RPC_BODY_BYTES + 1));
   assert.notEqual(overCap.status, 200);
   if (overCap.status !== null) assert.equal(overCap.status, 413);
   if (overCap.body) assert.deepEqual(JSON.parse(overCap.body), { error: 'payload too large' });
 
-  const after = await post(url, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
+  const after = await post(bridge, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
   assert.equal(after.status, 200);
 });

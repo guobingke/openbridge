@@ -64,6 +64,13 @@ where the reason is `OPENCODE_CONFIG_CONTENT is not valid JSON` or
 `<openbridge_tool_call>` tool fallback still applies, so the model can call
 tools through the text prompt instead of the MCP bridge.
 
+## "could not list tool permission requests"
+
+OpenBridge asks `opencode serve` for pending tool permissions so that it can
+reject OpenCode's own tools. When it cannot read that list it stops the run
+rather than let a tool run unseen. Update OpenCode if the message says HTTP 404,
+and retry. `--verbose` shows each failed check.
+
 ## A provider is not connected or is disabled
 
 `openbridge --list --provider <id>` lists only that provider. If the ID is
@@ -187,6 +194,13 @@ silently enables `bypassPermissions`.
 
 Explicit opt-in options:
 
+- Project config: create `openbridge.json` or `.openbridge.json` in the project
+  directory (or any parent up to the nearest `.git` root):
+  `{ "permissionMode": "bypassPermissions", "allowedTools": ["Bash(npm test:*)"] }`
+  for full autonomous edits + commands without prompting, or `"manual"` for
+  standard per-action approval. Precedence is Claude args > OpenBridge flags >
+  environment variables > project config > built-in safe default; `allowedTools`
+  rules are merged.
 - `--allow-tool '<rule>'` (repeatable) or `OPENBRIDGE_ALLOWED_TOOLS` (comma/newline/JSON)
   adds Claude Code permission allow rules (for example `Bash(npm test:*)`).
 - `--permission-mode <auto-safe|acceptEdits|default|manual|plan|auto|dontAsk|bypassPermissions>`
@@ -494,6 +508,7 @@ and configuration are untouched.
 | Message | What to do |
 | --- | --- |
 | `<name> CLI has reached its usage limit` | Wait for the plan's reset, or choose another `--source`. |
+| `<name> CLI has no remaining credit` | Add credit or update billing for that CLI, or choose another `--source`. |
 | `<name> CLI is not signed in` | Run that CLI once on its own and sign in. |
 | `<name> CLI does not support the options that keep its own tools off` | Update that CLI. OpenBridge will not run it without them. |
 | `prompt is too long` | Compact or start a new chat. AGY as the client cannot be told the model's limit, so it does not compact by itself. |

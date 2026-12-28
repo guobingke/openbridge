@@ -91,9 +91,43 @@ export function buildOpencodeConfigContent({ existing = '', baseUrl, models = []
 function hasFlag(args, names) {
   for (const a of args || []) {
     if (a === '--') break;
-    if (names.some((n) => a === n || a.startsWith(`${n}=`))) return true;
+    if (typeof a !== 'string') continue;
+    for (const n of names) {
+      if (a === n || a.startsWith(`${n}=`)) return true;
+      // Glued short form (-mvalue), accepted by commander-style CLIs.
+      // Scoped to the actual short flags we guard (-m) to avoid false positives
+      // like a hypothetical "-max-tokens" matching "-m".
+      if (n === '-m' && a.startsWith('-m') && a.length > 2) return true;
+    }
   }
   return false;
+}
+
+// OpenCode v2 global flags that may precede the subcommand (opencode --help).
+// Value-taking globals consume their next token; unknown flags stop the scan
+// so unusual shapes fall back to today's conservative behavior.
+const OPENCODE_GLOBAL_BOOLS = new Set(['--print-logs', '--wizard', '--standalone']);
+const OPENCODE_GLOBAL_TERMINALS = new Set(['--help', '-h', '--version', '-v']);
+const OPENCODE_GLOBAL_VALUES = new Set(['--log-level', '--completions', '--server']);
+
+function findOpenCodeSubcommand(args) {
+  const list = Array.isArray(args) ? args : [];
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (typeof a !== 'string') return null;
+    if (a === '--') return null;
+    if (!a.startsWith('-')) return { index: i, name: a };
+    const base = a.split('=', 1)[0];
+    if (OPENCODE_GLOBAL_TERMINALS.has(a) || OPENCODE_GLOBAL_TERMINALS.has(base)) return null;
+    if (OPENCODE_GLOBAL_BOOLS.has(a) || OPENCODE_GLOBAL_BOOLS.has(base)) continue;
+    if (OPENCODE_GLOBAL_VALUES.has(base)) {
+      // --flag value (separate) consumes next token; --flag=value is self-contained.
+      if (!a.includes('=')) i++;
+      continue;
+    }
+    return null; // unknown leading flag: stop scanning (conservative)
+  }
+  return null;
 }
 
 /** Read a CLI's major version, or null when it can't be determined. */
@@ -255,8 +289,9 @@ export const CLIENT_ADAPTERS = Object.freeze({
     // v2 also attaches to a shared background server by default; that server
     // never sees this session's config, so ask for a private one.
     buildArgs: ({ args = [], model = null, explicitModel = false, majorVersion = null }) => {
-      const run = args[0] === 'run';
-      const tui = !args.length || args[0].startsWith('-') || /[\\/.]/.test(args[0]);
+      const sub = findOpenCodeSubcommand(args);
+      const run = sub?.name === 'run';
+      const tui = !sub || /[\\/.]/.test(sub.name); // no subcommand, or a path → TUI
       const standalone = majorVersion >= 2 && (run || tui) && !hasFlag(args, ['--standalone', '--server']);
       const runModel = run && explicitModel && model && !hasFlag(args, ['-m', '--model']);
       if (run) {
@@ -264,7 +299,8 @@ export const CLIENT_ADAPTERS = Object.freeze({
           ...(standalone ? ['--standalone'] : []),
           ...(runModel ? ['-m', `openbridge/${model}`] : []),
         ];
-        return extra.length ? ['run', ...extra, ...args.slice(1)] : [...args];
+        // Preserve any global flags the user placed before `run`.
+        return extra.length ? [...args.slice(0, sub.index), 'run', ...extra, ...args.slice(sub.index + 1)] : [...args];
       }
       return standalone ? ['--standalone', ...args] : [...args];
     },

@@ -3101,7 +3101,7 @@ export function resetOpencodeCaches() {
  * tail for failure diagnostics. The returned object exposes `pid`, `exited`,
  * `exitCode`, `exitSignal`, `stderrTail`, `close()` and `onExit(fn)`.
  */
-export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {}, bridgeUrl = '', bridgeExtraConfig = null } = {}) {
+export function startOpencodeServer({ binary, env = process.env, platform = process.platform, spawnImpl = null, timeoutMs = 30000, signal = null, log = () => {}, bridgeUrl = '', bridgeToken = '', bridgeExtraConfig = null } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
@@ -3118,7 +3118,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     // prompt-tag tool fallback still applies.
     let childEnv = env;
     if (bridgeUrl) {
-      const merged = mergeServeBridgeConfigContent(env?.OPENCODE_CONFIG_CONTENT, bridgeUrl, bridgeExtraConfig);
+      const merged = mergeServeBridgeConfigContent(env?.OPENCODE_CONFIG_CONTENT, bridgeUrl, bridgeExtraConfig, bridgeToken);
       if (merged.ok) {
         childEnv = { ...env, OPENCODE_CONFIG_CONTENT: merged.content };
       } else {
@@ -4838,37 +4838,50 @@ export async function serveChat({
   let bridgePermissionRejects = 0;
   let lastPermissionKey = '';
   let identicalPermissionRejects = 0;
-  let lastPermissionIssue = null;
+  let permissionCheckFailures = 0;
 
   /**
    * A pending tool-permission request would block the run until the deadline:
    * text-only sessions deny tools, so if one appears the bridge rejects it and
-   * reports the exact action/resource. Permission-check transport errors are
-   * logged, never swallowed silently.
+   * reports the exact action/resource. `{ unknown: true }` means the check
+   * itself failed: the caller must not act on the run until a check succeeds,
+   * and repeated failures end the run.
    */
   const pendingPermission = async (sessionId) => {
+    const checkFailed = (issue, error, fatal = false) => {
+      permissionCheckFailures += 1;
+      log(
+        `[openbridge] opencode serve permission check failed (${issue}) (${permissionCheckFailures}/${MAX_CONSECUTIVE_SERVE_POLL_FAILURES})`,
+      );
+      if (fatal || permissionCheckFailures >= MAX_CONSECUTIVE_SERVE_POLL_FAILURES) throw error;
+      return { unknown: true };
+    };
     let listed;
     try {
       listed = await call('GET', `/api/session/${sessionId}/permission`);
     } catch (err) {
       if (err && err.code === 'SERVE_CANCELLED') throw err;
-      const issue = err && err.message ? err.message : String(err);
-      if (issue !== lastPermissionIssue) {
-        lastPermissionIssue = issue;
-        log(`[openbridge] opencode serve permission check failed: ${issue}`);
-      }
-      return null;
+      return checkFailed(err && err.message ? err.message : String(err), err);
     }
     if (!listed.ok) {
-      const issue = `HTTP ${listed.status}${listed.text ? `: ${listed.text.slice(0, 160)}` : ''}`;
-      if (issue !== lastPermissionIssue) {
-        lastPermissionIssue = issue;
-        log(`[openbridge] opencode serve permission check failed (${issue})`);
-      }
-      return null;
+      const detail = listed.text ? listed.text.slice(0, 160) : '';
+      const error = new OpenBridgeError(
+        `opencode serve could not list tool permission requests (HTTP ${listed.status}), so the run was stopped`,
+        { code: 'SERVE_PERMISSION_REJECTED', hint: detail || undefined },
+      );
+      return checkFailed(`HTTP ${listed.status}${detail ? `: ${detail}` : ''}`, error, [401, 403, 404].includes(listed.status));
     }
-    lastPermissionIssue = null;
-    const list = Array.isArray(listed.json?.data) ? listed.json.data : Array.isArray(listed.json) ? listed.json : [];
+    const list = Array.isArray(listed.json?.data) ? listed.json.data : listed.json;
+    if (!Array.isArray(list)) {
+      return checkFailed(
+        'the reply is not a list',
+        new OpenBridgeError('opencode serve could not list tool permission requests (the reply is not a list), so the run was stopped', {
+          code: 'SERVE_PERMISSION_REJECTED',
+          hint: listed.text ? listed.text.slice(0, 160) : undefined,
+        }),
+      );
+    }
+    permissionCheckFailures = 0;
     const first = list.find((entry) => entry && (entry.id || entry.requestID));
     if (!first) return null;
     const id = first.id || first.requestID;
@@ -5022,7 +5035,7 @@ export async function serveChat({
   let cleanupTimeoutMs = deleteTimeoutMs;
   // Structured tool bridge: when the serve child was started with the bridge
   // MCP server configured, use the restricted bridge agent (only the bridge
-  // tools are permitted; built-in OpenCode tools are denied). If the server
+  // tools run; built-in OpenCode tools ask and are rejected). If the server
   // does not know that agent (older/different serve instance), fall back to a
   // plain session and keep the prompt-tag tool fallback.
   const clientTools = Array.isArray(body?.tools) ? body.tools : [];
@@ -5631,6 +5644,10 @@ export async function serveChat({
       const ordered = orderServeMessages(items);
       noteInternalToolSteps(ordered);
       const pendingPermissionNow = await pendingPermission(sessionId);
+      if (pendingPermissionNow?.unknown) {
+        assertNotStalled();
+        continue;
+      }
       emitProgress(ordered, pendingPermissionNow);
       updateProgress(ordered);
       const textOut = latestAssistantText(ordered);

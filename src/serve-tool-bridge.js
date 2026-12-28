@@ -10,10 +10,12 @@
 // checks and execution, and the next turn continues with the tool_result.
 //
 // Nothing is ever executed here, and a tool call is only accepted for the
-// session whose Claude Code request declared that tool.
+// session whose Claude Code request declared that tool. Every request must carry
+// the bridge's own random token, which only the serve child's config receives.
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { constantTimeEqual, isJsonContentType, isLoopbackHostHeader } from './request-guards.js';
 import { VERSION } from './version.js';
 
 export const SERVE_BRIDGE_SERVER_NAME = 'openbridge';
@@ -72,17 +74,18 @@ export function serveBridgeTools(tools) {
 
 /**
  * OpenCode configuration to merge into the serve child's environment: one
- * remote MCP server (this bridge) plus a hidden primary agent whose permission
- * rules deny every built-in OpenCode tool and allow only the bridge tools, so
- * the model can only request tools that Claude Code will approve and run.
+ * remote MCP server (this bridge) plus a hidden primary agent. Its permission
+ * rules allow only the bridge tools and leave built-in OpenCode tools at `ask`,
+ * which the serve loop rejects, so only Claude Code approves and runs tools.
  */
-export function serveBridgeOpencodeConfig(bridgeUrl) {
+export function serveBridgeOpencodeConfig(bridgeUrl, bridgeToken = '') {
   return {
     mcp: {
       servers: {
         [SERVE_BRIDGE_SERVER_NAME]: {
           type: 'remote',
           url: bridgeUrl,
+          ...(bridgeToken ? { headers: { Authorization: `Bearer ${bridgeToken}` } } : {}),
           oauth: false,
           protocol: 'legacy',
         },
@@ -135,7 +138,7 @@ function mergeConfig(base, extra) {
  * Returns { ok: true, content } or { ok: false, reason } when the existing
  * value is not a JSON object we can safely extend.
  */
-export function mergeServeBridgeConfigContent(existing, bridgeUrl, extraConfig = null) {
+export function mergeServeBridgeConfigContent(existing, bridgeUrl, extraConfig = null, bridgeToken = '') {
   let base = {};
   if (typeof existing === 'string' && existing.trim()) {
     try {
@@ -146,18 +149,20 @@ export function mergeServeBridgeConfigContent(existing, bridgeUrl, extraConfig =
       return { ok: false, reason: 'OPENCODE_CONFIG_CONTENT is not valid JSON' };
     }
   }
-  const merged = mergeConfig(mergeConfig(base, extraConfig || {}), serveBridgeOpencodeConfig(bridgeUrl));
+  const merged = mergeConfig(mergeConfig(base, extraConfig || {}), serveBridgeOpencodeConfig(bridgeUrl, bridgeToken));
   return { ok: true, content: JSON.stringify(merged) };
 }
 
 /**
  * Start the in-process MCP server for the serve tool bridge.
- * `ensureStarted()` is idempotent and resolves to the MCP URL.
+ * `ensureStarted()` is idempotent and resolves to the MCP URL. Clients must send
+ * `token` as `Authorization: Bearer <token>`.
  */
 export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pendingTimeoutMs = DEFAULT_PENDING_TIMEOUT_MS } = {}) {
   let server = null;
   let starting = null;
   let url = '';
+  const token = randomBytes(32).toString('hex');
   /** sessionId -> { tools: Map<name, mcpTool>, onToolCall, pending: Map<response, { res, requestId, timer }> } */
   const sessions = new Map();
 
@@ -332,6 +337,22 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     respondError(res, msg.id, -32601, `Method not found: ${method}`);
   };
 
+  /** Refuse a request before its body is read. Returns true when it was refused. */
+  const refuse = (req, res) => {
+    const reject = (status, error) => {
+      writeJson(res, status, { error });
+      req.resume();
+      return true;
+    };
+    // Browsers send Origin with every POST. An MCP client outside one does not.
+    if (req.headers.origin !== undefined) return reject(403, 'cross-origin requests are not allowed');
+    if (!isLoopbackHostHeader(req.headers.host)) return reject(403, 'forbidden Host header');
+    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '')?.[1];
+    if (!constantTimeEqual(bearer, token)) return reject(401, 'missing or invalid bridge token');
+    if (req.method === 'POST' && !isJsonContentType(req.headers['content-type'])) return reject(415, 'Content-Type must be application/json');
+    return false;
+  };
+
   const ensureStarted = () => {
     if (starting) return starting;
     starting = new Promise((resolve, reject) => {
@@ -347,6 +368,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
           req.resume();
           return;
         }
+        if (refuse(req, res)) return;
         if (req.method === 'GET' || req.method === 'DELETE') {
           // Streamable HTTP allows servers to decline the notification stream.
           res.writeHead(405, { 'content-type': 'application/json', allow: 'POST' });
@@ -454,6 +476,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     get url() {
       return url;
     },
+    token,
     ensureStarted,
     registerSession,
     hasTools,

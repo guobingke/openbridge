@@ -72,15 +72,23 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
   `/healthz`, `/v1/models`, and `/openbridge/context` remain unauthenticated on
   loopback (still subject to `Host`/`Origin` checks). Do not expose the port
   through a tunnel or reverse proxy.
-- **The MCP tool bridge is loopback-only and metadata-scoped.** Its in-process
-  HTTP server binds `127.0.0.1` for the life of the proxy, publishes only the
+- **The MCP tool bridge is loopback-only, authenticated and metadata-scoped.** Its
+  in-process HTTP server binds `127.0.0.1` for the life of the proxy, publishes only the
   Claude Code tools declared for the active turn, never executes a tool itself,
   scopes `tools/list`/`tools/call` by OpenCode `ai.opencode/sessionID` metadata,
   binds detach to the active registration, and caps pending calls per session.
-  Session scoping relies on OpenCode-injected metadata rather than a separate
-  auth token, so a same-user local process that learns the bridge URL can reach
-  it (the same trust boundary as the proxy). Bridge authentication/fail-open
-  hardening is tracked in #2.
+  Every request needs the bridge's own 256-bit random token (constant-time
+  `Authorization: Bearer` check, `401` otherwise), created per launch and passed
+  only to the `opencode serve` child in `OPENCODE_CONFIG_CONTENT`. Any `Origin`
+  header or a non-loopback `Host` is refused with `403`, and a non-JSON POST with
+  `415`, before the body is read. A process that can read the environment of the
+  serve child can still read the token.
+- **OpenCode built-in tools ask, and OpenBridge rejects.** Sessions are created
+  with rules that deny `execute` and `question`, allow only `openbridge_*` and
+  leave the other built-in tools at `ask`; the plain-session fallback gets the
+  same rules. OpenBridge rejects each request. If it cannot read the list of
+  pending requests (three checks in a row, or one `401`/`403`/`404`), it stops the
+  run and deletes the session instead of accepting an answer.
 - **The child process is trusted.** `claude` comes from `PATH`, `CLAUDE_PATH`, or
   a standard npm install. A malicious executable earlier on `PATH` is outside the
   model; verify your `PATH` if you are in a shared environment.

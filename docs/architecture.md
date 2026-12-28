@@ -47,6 +47,7 @@ and no API keys are copied or rewritten.
 | `src/context-resolver.js` | Catalog context lookup with provenance, pagination/header-aware refresh, timeout/abort, cooldown, single-flight dedupe, and config-override precedence. |
 | `src/context-tracker.js` | In-memory per-tab/per-model usage tracker with TTL eviction, bounded tab count, pure projection, and `/clear` reset heuristic. |
 | `src/serve-tool-bridge.js` | In-process MCP server bridging Claude Code tools to `opencode serve` custom agents over V2 `mcp.servers` + RPC. |
+| `src/request-guards.js` | Host, content-type and constant-time token checks shared by the proxy and the tool bridge. |
 | `src/spawn.js` | Cross-platform `spawn` helpers. Avoids `shell: true` with an args array (Node DEP0190 / command-injection hazard) and handles Windows `.cmd` shims through an explicit `cmd.exe /d /s /c` invocation. |
 | `src/ui.js` | Animated preflight, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
 | `src/banner.js` | Startup wordmark and bridge-arch banner rendering, ANSI color/depth handling, and non-TTY, CI and narrow-terminal fallbacks. |
@@ -244,11 +245,19 @@ when metadata is absent); detach is identity-bound; pending responses are
 keyed by held HTTP response so duplicate JSON-RPC IDs settle independently and
 are capped at 64 per session with disconnect release. Free `opencode` models,
 invalid/non-object `OPENCODE_CONFIG_CONTENT`, older/injected serve builds, and
-markup-only models use the prompt-tag `<openbridge_tool_call>` fallback. The
-bridge trusts loopback and OpenCode-provided session metadata rather than
-separate authentication: another same-user local process that learns the
-bridge URL can reach it, the same trust boundary as the proxy; bridge
-authentication/fail-open hardening is tracked in #2.
+markup-only models use the prompt-tag `<openbridge_tool_call>` fallback.
+
+Each bridge creates a random token. `startOpencodeServer` writes it to
+`mcp.servers.openbridge.headers.Authorization`, so only the serve child gets it.
+The bridge answers `401` without it, `403` for any `Origin` or a non-loopback
+`Host`, and `415` for a POST that is not JSON.
+
+`serveChat` lists pending tool permissions on every poll. While that list cannot
+be read (a transport error, an HTTP error or a reply that is not a list), the
+poll is not used: no text is streamed and no answer is accepted. Three failures
+in a row, or one `401`/`403`/`404`, end the run (`SERVE_PERMISSION_REJECTED`, or
+the transport error) and delete the session. A client tool call that arrives over
+the bridge ends the run without this check; Claude Code still approves that tool.
 
 Genuine quota refusals return `429 rate_limit_error` with integer `retry-after`,
 `x-should-retry: false`, a human-readable reset time, and honest retry guidance.
@@ -620,6 +629,9 @@ client ──► ingress route ──► canonical request ──► backend ─
 - **`src/backends/`** finds providers. HTTP backends are called directly. CLI
   backends (`claude-cli`, `codex`, `agy`) run the user's signed-in CLI as a model.
 - **`src/clients/`** sets each client's environment and arguments for one launch.
+  OpenCode accepts `--print-logs` and `--log-level` before `run`. A client-side
+  model override (including `-mVALUE` for OpenCode, Codex and Gemini) takes
+  precedence over the model OpenBridge would inject.
   It does not edit the client's own config files.
 
 Rules the CLI backends rely on:

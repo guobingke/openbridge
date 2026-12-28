@@ -10,7 +10,7 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Windows prints DEP0190 when a child is spawned with args + shell:true. We never
@@ -67,6 +67,7 @@ import {
   mergePermissionOverlay,
   normalizeClaudePermissionMode,
   readCustomSettingsValue,
+  readOpenBridgeProjectConfig,
   resolveClaudePermissionProfile,
   stripSettingsFlag,
   withPermissionModeArg,
@@ -178,6 +179,12 @@ RESUMING A BRIDGED SESSION
   through Claude Code's background daemon, which does not inherit the shell's
   gateway env vars. Each OpenBridge launch uses an isolated Claude Code settings
   file; fresh sessions always start on the configured default model.
+
+PROJECT CONFIG
+  Optional openbridge.json (or .openbridge.json) in the project directory (or
+  nearest parent up to the .git root) sets default Claude permission settings:
+    { "permissionMode": "bypassPermissions", "allowedTools": ["Bash(npm test:*)"] }
+  Precedence: Claude args > OpenBridge flags > env vars > project config > default.
 
 ENVIRONMENT
   OPENBRIDGE_MODEL / OPENBRIDGE_HAIKU_MODEL   model overrides (flags win)
@@ -891,19 +898,22 @@ async function doList(flags, { env = process.env, homedir = resolveHomedir(env) 
  * Apply explicitly requested permission options to a `--source` Claude launch.
  * Without them the user's own Claude Code settings stay in charge.
  */
-export function withRequestedPermissions(args, { flags = {}, model = '', env = process.env } = {}) {
+export function withRequestedPermissions(args, { flags = {}, model = '', env = process.env, cwd = process.cwd(), projectConfig = null } = {}) {
+  const cfg = projectConfig ?? readOpenBridgeProjectConfig({ cwd });
   const requested = flags.permissionMode || flags.allowedTools?.length ||
-    env.OPENBRIDGE_PERMISSION_MODE?.trim() || env.OPENBRIDGE_ALLOWED_TOOLS?.trim();
-  if (!requested) return { args, note: null };
+    env.OPENBRIDGE_PERMISSION_MODE?.trim() || env.OPENBRIDGE_ALLOWED_TOOLS?.trim() ||
+    cfg?.permissionMode || cfg?.allowedTools?.length;
+  if (!requested) return { args, note: cfg?.error ? `ignoring invalid project config ${cfg.path}: ${cfg.error}` : null };
   const profile = resolveClaudePermissionProfile({
-    model, claudeArgs: args, env, permissionMode: flags.permissionMode, allowedTools: flags.allowedTools,
+    model, claudeArgs: args, env, permissionMode: flags.permissionMode, allowedTools: flags.allowedTools, projectConfig: cfg,
   });
   const next = withPermissionModeArg(args, profile.defaultMode);
-  if (!profile.settings) return { args: next, note: null };
+  const configNote = cfg?.error ? `ignoring invalid project config ${cfg.path}: ${cfg.error}` : null;
+  if (!profile.settings) return { args: next, note: configNote };
   if (hasSettingsFlag(args)) {
-    return { args: next, note: 'your --settings flag takes precedence, so OpenBridge permission rules were not added' };
+    return { args: next, note: configNote || 'your --settings flag takes precedence, so OpenBridge permission rules were not added' };
   }
-  return { args: ['--settings', JSON.stringify(profile.settings), ...next], note: null };
+  return { args: ['--settings', JSON.stringify(profile.settings), ...next], note: configNote };
 }
 
 async function doUniversalCommand(command, args, flags) {
@@ -1516,6 +1526,7 @@ async function main() {
     viaServe: Boolean(launchProvider?.viaServe),
     protocol: launchProvider?.protocol || '',
   });
+  const projectConfig = readOpenBridgeProjectConfig({ cwd: process.cwd() });
   const permissionProfile = resolveClaudePermissionProfile({
     model: servedDefault,
     anthropicNative: upstream.anthropicNative,
@@ -1525,15 +1536,21 @@ async function main() {
     env,
     permissionMode: flags.permissionMode,
     allowedTools: flags.allowedTools,
+    projectConfig,
   });
+  const configSourceSuffix = permissionProfile.source === 'project-config' && projectConfig.path
+    ? `; from ${basename(projectConfig.path)}`
+    : '';
   const permissionModeNote =
     permissionProfile.modeLabel === 'auto-safe'
-      ? 'auto-safe (edits + routine dev Bash auto-approved; risky commands ask)'
+      ? `auto-safe (edits + routine dev Bash auto-approved; risky commands ask${configSourceSuffix})`
       : permissionProfile.modeLabel === 'manual'
-        ? 'manual (standard per-action approval)'
+        ? `manual (standard per-action approval${configSourceSuffix})`
         : permissionProfile.modeLabel === 'bypassPermissions'
-          ? 'bypassPermissions (permission checks disabled)'
-          : null;
+          ? `bypassPermissions (permission checks disabled${configSourceSuffix})`
+          : configSourceSuffix
+            ? `${permissionProfile.modeLabel} (${configSourceSuffix.slice(2)})`
+            : null;
   ui.summary({
     installation: {
       installed: true,
@@ -1551,7 +1568,17 @@ async function main() {
     haikuRoute: servedHaiku,
     session: { mode: resumeMode ? 'resumed' : 'new', model: sessionModel },
     ...(permissionModeNote ? { permissionModeNote } : {}),
-    ...(autoModeNote ? { autoModeNote: permissionProfile.active && permissionProfile.defaultMode && permissionProfile.defaultMode !== 'bypassPermissions' ? `unavailable (non-Claude lane; launch permissions use ${permissionProfile.defaultMode})` : 'unavailable (non-Claude lane; use shift+tab or acceptEdits)' } : {}),
+    ...(autoModeNote
+      ? {
+          autoModeNote: permissionProfile.hookAttached
+            ? `native unavailable (non-Claude lane; auto-safe hook active, launch permissions use ${permissionProfile.defaultMode})`
+            : permissionProfile.bypassPermissions
+              ? 'not used (bypassPermissions active)'
+              : permissionProfile.active && permissionProfile.defaultMode && permissionProfile.defaultMode !== 'bypassPermissions'
+                ? `unavailable (non-Claude lane; launch permissions use ${permissionProfile.defaultMode})`
+                : 'unavailable (non-Claude lane; use shift+tab or acceptEdits)',
+        }
+      : {}),
   });
 
   // Verbose runs keep the extra log details; normal TTY runs use the summary.
@@ -1567,6 +1594,9 @@ async function main() {
   note(`providers: ${[...registry.keys()].join(', ')}`);
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
+  if (projectConfig.error) {
+    process.stderr.write(`[openbridge] ignoring invalid project config ${projectConfig.path}: ${projectConfig.error}\n`);
+  }
   if (autoModeNote) note(`[openbridge] ${autoModeNote}`);
   if (permissionProfile.invalidMode) {
     note(`[openbridge] ignoring invalid permission mode "${permissionProfile.invalidMode}"; using the safe default acceptEdits for this non-Claude lane`);

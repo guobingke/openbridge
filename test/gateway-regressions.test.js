@@ -188,7 +188,7 @@ function makeServeFetch({ sessions }) {
     if (!sessionMatch) return jsonResponse({ error: 'not found' }, 404);
     const sid = sessionMatch[1];
     const rest = sessionMatch[2] || '';
-    if (rest === '/model' || rest === '/permission') return jsonResponse({ data: {} });
+    if (rest === '/model' || rest === '/permission') return jsonResponse({ data: rest === '/permission' ? [] : {} });
     if (rest === '/prompt' && method === 'POST') return jsonResponse({ data: { id: 'msg_1' } });
     if (rest === '' && method === 'DELETE') return jsonResponse({});
     if (rest === '/message' && method === 'GET') {
@@ -1123,10 +1123,10 @@ test('concurrent 3-model simulation stays isolated when request and session orde
 // ---------------------------------------------------------------------------
 
 /** Minimal Streamable HTTP MCP client step: POST one JSON-RPC message. */
-function mcpPost(url, message, { signal } = {}) {
-  return fetch(url, {
+function mcpPost(bridge, message, { signal } = {}) {
+  return fetch(bridge.url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bridge.token}` },
     body: JSON.stringify(message),
     ...(signal ? { signal } : {}),
   });
@@ -1176,16 +1176,16 @@ test('serve bridge config publishes declared tools and keeps the user config int
 
 test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call held until detach', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
 
-  const init = await mcpPost(url, { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
+  const init = await mcpPost(bridge, { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
   const initJson = await init.json();
   assert.equal(initJson.result.protocolVersion, '2025-11-25');
   assert.ok(initJson.result.capabilities.tools);
-  const notif = await mcpPost(url, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  const notif = await mcpPost(bridge, { jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(notif.status, 202);
-  const emptyList = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const emptyList = await mcpPost(bridge, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
   assert.deepEqual((await emptyList.json()).result.tools, []);
 
   const calls = [];
@@ -1194,14 +1194,14 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
     onToolCall: (call) => calls.push(call),
   });
 
-  const list = await mcpPost(url, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const list = await mcpPost(bridge, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const listed = (await list.json()).result.tools;
   assert.deepEqual(listed.map((x) => x.name), ['Bash']);
   assert.equal(listed[0].inputSchema.properties.command.type, 'string');
 
   // A tool call for this session is held open and handed to the turn handler.
   let heldResolved = false;
-  const held = mcpPost(url, {
+  const held = mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
@@ -1222,7 +1222,7 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
   assert.equal(calls.length, 1, 'detach does not re-fire the handler');
 
   // Calls for an unknown session or undeclared tool are refused immediately.
-  const orphan = await mcpPost(url, {
+  const orphan = await mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 4,
     method: 'tools/call',
@@ -1230,7 +1230,7 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
   });
   assert.equal((await orphan.json()).result.isError, true);
   const detachB = bridge.registerSession('ses_b', { tools: [{ name: 'Read', input_schema: { type: 'object' } }], onToolCall: () => {} });
-  const undeclared = await mcpPost(url, {
+  const undeclared = await mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 5,
     method: 'tools/call',
@@ -1244,7 +1244,7 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
 
 test('serve tool bridge rejects batch tools/call without handing it off', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   const detach = bridge.registerSession('ses_batch', {
@@ -1252,7 +1252,7 @@ test('serve tool bridge rejects batch tools/call without handing it off', async 
     onToolCall: (call) => calls.push(call),
   });
 
-  const response = mcpPost(url, [
+  const response = mcpPost(bridge, [
     { jsonrpc: '2.0', id: 1, method: 'ping' },
     {
       jsonrpc: '2.0',
@@ -1270,7 +1270,7 @@ test('serve tool bridge rejects batch tools/call without handing it off', async 
 
 test('serve tool bridge scopes tools/list to the requesting session', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const detachA = bridge.registerSession('ses_a', {
     tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
@@ -1279,13 +1279,13 @@ test('serve tool bridge scopes tools/list to the requesting session', async (t) 
     tools: [{ name: 'Read', input_schema: { type: 'object' } }],
   });
 
-  const listA = await mcpPost(url, {
+  const listA = await mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 1,
     method: 'tools/list',
     params: { _meta: { 'ai.opencode/sessionID': 'ses_a' } },
   });
-  const listB = await mcpPost(url, {
+  const listB = await mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 2,
     method: 'tools/list',
@@ -1293,9 +1293,9 @@ test('serve tool bridge scopes tools/list to the requesting session', async (t) 
   });
   assert.deepEqual((await listA.json()).result.tools.map((tool) => tool.name), ['Bash']);
   assert.deepEqual((await listB.json()).result.tools.map((tool) => tool.name), ['Read']);
-  const ambiguous = await mcpPost(url, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  const ambiguous = await mcpPost(bridge, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
   assert.deepEqual((await ambiguous.json()).result.tools, [], 'unscoped listing cannot expose multiple sessions');
-  const unknown = await mcpPost(url, {
+  const unknown = await mcpPost(bridge, {
     jsonrpc: '2.0', id: 4, method: 'tools/list', params: { _meta: { 'ai.opencode/sessionID': 'unknown' } },
   });
   assert.deepEqual((await unknown.json()).result.tools, []);
@@ -1305,7 +1305,7 @@ test('serve tool bridge scopes tools/list to the requesting session', async (t) 
 
 test('serve tool bridge ignores a stale detach after a session id is replaced', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const oldDetach = bridge.registerSession('ses_reused', {
     tools: [{ name: 'Old', input_schema: { type: 'object' } }],
@@ -1317,7 +1317,7 @@ test('serve tool bridge ignores a stale detach after a session id is replaced', 
   });
   oldDetach();
 
-  const pending = mcpPost(url, {
+  const pending = mcpPost(bridge, {
     jsonrpc: '2.0',
     id: 7,
     method: 'tools/call',
@@ -1332,7 +1332,7 @@ test('serve tool bridge ignores a stale detach after a session id is replaced', 
 
 test('serve tool bridge settles duplicate JSON-RPC ids independently on detach', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   const detach = bridge.registerSession('ses_duplicate', {
@@ -1342,7 +1342,7 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
   const firstController = new AbortController();
   const secondController = new AbortController();
   const first = mcpPost(
-    url,
+    bridge,
     {
       jsonrpc: '2.0',
       id: 9,
@@ -1352,7 +1352,7 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
     { signal: firstController.signal },
   );
   const second = mcpPost(
-    url,
+    bridge,
     {
       jsonrpc: '2.0',
       id: 9,
@@ -1382,7 +1382,7 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
 
 test('serve tool bridge bounds pending calls per session', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   const detach = bridge.registerSession('ses_limit', {
@@ -1392,7 +1392,7 @@ test('serve tool bridge bounds pending calls per session', async (t) => {
   const pending = [];
   for (let id = 0; id < MAX_PENDING_CALLS; id += 1) {
     pending.push(
-      mcpPost(url, {
+      mcpPost(bridge, {
         jsonrpc: '2.0',
         id,
         method: 'tools/call',
@@ -1402,7 +1402,7 @@ test('serve tool bridge bounds pending calls per session', async (t) => {
   }
   for (let i = 0; i < 400 && calls.length < MAX_PENDING_CALLS; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(calls.length, MAX_PENDING_CALLS);
-  const overflow = await mcpPost(url, {
+  const overflow = await mcpPost(bridge, {
     jsonrpc: '2.0',
     id: MAX_PENDING_CALLS,
     method: 'tools/call',
@@ -1419,7 +1419,7 @@ test('serve tool bridge bounds pending calls per session', async (t) => {
 
 test('serve tool bridge frees a pending slot when the MCP client disconnects', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
-  const url = await bridge.ensureStarted();
+  await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
   const detach = bridge.registerSession('ses_disconnect', {
@@ -1431,7 +1431,7 @@ test('serve tool bridge frees a pending slot when the MCP client disconnects', a
   for (let id = 0; id < MAX_PENDING_CALLS; id += 1) {
     const controller = new AbortController();
     controllers.push(controller);
-    pending.push(mcpPost(url, {
+    pending.push(mcpPost(bridge, {
       jsonrpc: '2.0', id, method: 'tools/call',
       params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_disconnect' } },
     }, { signal: controller.signal }).catch((err) => err));
@@ -1442,7 +1442,7 @@ test('serve tool bridge frees a pending slot when the MCP client disconnects', a
     controllers[0].abort();
     await pending[0];
     for (let i = 0; i < 50; i += 1) {
-      const next = mcpPost(url, {
+      const next = mcpPost(bridge, {
         jsonrpc: '2.0', id: 'new', method: 'tools/call',
         params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_disconnect' } },
       });
@@ -1484,7 +1484,7 @@ test('serveChat ends the run on a bridge tool call, returns tool_use, and cleans
     }
     if (u.pathname.endsWith('/message') && method === 'GET') {
       if (!mcpResult) {
-        mcpResult = mcpPost(bridge.url, {
+        mcpResult = mcpPost(bridge, {
           jsonrpc: '2.0',
           id: 9,
           method: 'tools/call',
@@ -1598,13 +1598,13 @@ test('serve lane forwards bridge tool calls as tool_use blocks (including identi
         fetchImpl.fired = fetchImpl.fired || new Set();
         fetchImpl.fired.add(sid);
         // Two identical calls in one step must both surface to Claude Code.
-        mcpPost(bridge.url, {
+        mcpPost(bridge, {
           jsonrpc: '2.0',
           id: `a_${sid}`,
           method: 'tools/call',
           params: { name: 'Bash', arguments: { command: 'ls' }, _meta: { 'ai.opencode/sessionID': sid } },
         });
-        mcpPost(bridge.url, {
+        mcpPost(bridge, {
           jsonrpc: '2.0',
           id: `b_${sid}`,
           method: 'tools/call',

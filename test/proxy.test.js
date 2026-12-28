@@ -4238,6 +4238,7 @@ test('serve bridge: polls until time.completed so the answer is never a truncate
     if (u.pathname === '/api/session' && method === 'POST') return json({ data: { id: 'ses_wait' } });
     if (u.pathname.endsWith('/model')) return json({ data: {} });
     if (u.pathname.endsWith('/prompt')) return json({ data: { id: 'msg_1' } });
+    if (u.pathname.endsWith('/permission')) return json({ data: [] });
     if (u.pathname.endsWith('/message') && method === 'GET') {
       polls += 1;
       // First two reads expose the message mid-stream (no completion marker).
@@ -4916,6 +4917,7 @@ test('serve bridge: only the LAST completed assistant message is returned, and a
     }
     if (u.pathname.endsWith('/model')) return json({ data: {} });
     if (u.pathname.endsWith('/prompt')) return json({ data: { id: 'msg' } });
+    if (u.pathname.endsWith('/permission')) return json({ data: [] });
     if (u.pathname.endsWith('/message') && method === 'GET') {
       polls += 1;
       const first = { type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'first step' }] };
@@ -4948,6 +4950,7 @@ test('serve bridge: only the LAST completed assistant message is returned, and a
     const method = init.method || 'GET';
     if (u.pathname === '/api/session' && method === 'POST') return json({ data: { id: 'ses_timeout' } });
     if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return json({ data: {} });
+    if (u.pathname.endsWith('/permission')) return json({ data: [] });
     if (u.pathname.endsWith('/message') && method === 'GET') {
       return json({ data: [{ type: 'assistant', time: { created: 1 }, content: [{ type: 'text', text: 'cut off mid' }] }] });
     }
@@ -5031,6 +5034,7 @@ test('truncated foreground stream recovers through opencode serve before surfaci
     const method = init.method || 'GET';
     if (u.pathname === '/api/session' && method === 'POST') return serveJson({ data: { id: 'ses_retry' } });
     if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return serveJson({ data: {} });
+    if (u.pathname.endsWith('/permission')) return serveJson({ data: [] });
     if (u.pathname.endsWith('/message') && method === 'GET') {
       return serveJson({
         data: [
@@ -6140,6 +6144,7 @@ test('collectSseToOpenai & serve lifecycle: supports message.content, reasoning 
       const p = new URL(url).pathname;
       const m = init.method || 'GET';
       if (p === '/api/session' && m === 'POST') return json({ id: 'ses_arr' });
+      if (p.endsWith('/permission')) return json([]);
       if (p.endsWith('/message') && m === 'GET') {
         return json([{ type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: 'array ok' }] }]);
       }
@@ -6258,6 +6263,7 @@ test('genuine serve 429: returns rate_limit_error with integer retry-after, rese
     if (u.host !== 'serve.test') return new Response('unexpected', { status: 500 });
     if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: 'ses_quota' } });
     if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+    if (u.pathname.endsWith('/permission')) return jsonReply({ data: [] });
     if (u.pathname.endsWith('/message') && method === 'GET') {
       return jsonReply({
         data: [
@@ -6375,6 +6381,7 @@ test('serve cache: stale server restarts once, a late old exit never clears a ne
     if (u.host.startsWith('serve')) {
       if (u.pathname === '/api/session' && method === 'POST') return jsonReply({ data: { id: `ses_${u.host}` } });
       if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonReply({ data: {} });
+      if (u.pathname.endsWith('/permission')) return jsonReply({ data: [] });
       if (u.pathname.endsWith('/message') && method === 'GET') {
         return jsonReply({
           data: [
@@ -9034,7 +9041,7 @@ test('serveChat: reconciles orphaned sessions after ambiguous create failures an
   assert.deepEqual(refused.calls, ['POST /api/session']);
 });
 
-test('serveChat: permission-check errors are logged, not swallowed silently', async () => {
+test('serveChat: permission-check errors are logged and end the run', async () => {
   const logs = [];
   const list = [{ type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] }];
   let permissionPolls = 0;
@@ -9055,12 +9062,12 @@ test('serveChat: permission-check errors are logged, not swallowed silently', as
       body: SESSION_BODY,
       fetchImpl: mock.fetchImpl,
       pollMs: 1,
-      timeoutMs: 25,
+      timeoutMs: 5000,
       log: (line) => logs.push(line),
     }),
-    (err) => err.code === 'SERVE_TIMEOUT',
+    (err) => err.code === 'SERVE_PERMISSION_REJECTED',
   );
-  assert.ok(permissionPolls >= 1);
+  assert.equal(permissionPolls, 3);
   assert.ok(
     logs.some((line) => /permission check failed \(HTTP 500/.test(line)),
     `permission check error was logged: ${logs.join('\n')}`,
