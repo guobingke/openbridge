@@ -29,11 +29,21 @@ export function geminiToCanonical(body = {}, { model = '', stream = false } = {}
   }
 
   const messages = [];
+  const pendingCalls = new Map();
   for (const turn of Array.isArray(body.contents) ? body.contents : []) {
-    if (!turn || typeof turn !== 'object') continue;
+    if (!Array.isArray(turn?.parts)) continue;
     const role = turn.role === 'model' ? 'assistant' : 'user';
+    if (role === 'assistant') {
+      pendingCalls.clear();
+    } else {
+      // Reserve explicit matches before consuming same-name calls in order.
+      for (const part of turn.parts) {
+        const result = part?.functionResponse;
+        if (result?.id) pendingCalls.get(result.name)?.delete(normalizeToolCallId(result.id, 'gemini'));
+      }
+    }
     const parts = [];
-    for (let i = 0; i < (Array.isArray(turn.parts) ? turn.parts.length : 0); i++) {
+    for (let i = 0; i < turn.parts.length; i++) {
       const p = turn.parts[i];
       if (!p || typeof p !== 'object') continue;
       if (p.thought === true && typeof p.text === 'string') {
@@ -51,14 +61,22 @@ export function geminiToCanonical(body = {}, { model = '', stream = false } = {}
           data: p.inlineData.data,
         });
       } else if (p.functionCall?.name) {
+        const { name } = p.functionCall;
+        const id = normalizeToolCallId(p.functionCall.id || `${name}_${messages.length}_${i}`, 'gemini', i);
+        if (!pendingCalls.has(name)) pendingCalls.set(name, new Set());
+        pendingCalls.get(name).add(id);
         parts.push({
           type: 'tool_use',
-          id: normalizeToolCallId(p.functionCall.id || `${p.functionCall.name}_${messages.length}_${i}`, 'gemini', i),
-          name: p.functionCall.name,
+          id,
+          name,
           input: safeParseJsonObject(p.functionCall.args),
           ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}),
         });
       } else if (p.functionResponse?.name) {
+        const { name, id } = p.functionResponse;
+        const pending = pendingCalls.get(name);
+        const callId = id || pending?.values().next().value;
+        if (!id && callId) pending.delete(callId);
         const respVal = p.functionResponse.response;
         const text = typeof respVal === 'string'
           ? respVal
@@ -67,8 +85,8 @@ export function geminiToCanonical(body = {}, { model = '', stream = false } = {}
             : JSON.stringify(respVal ?? {});
         parts.push({
           type: 'tool_result',
-          toolCallId: normalizeToolCallId(p.functionResponse.id || p.functionResponse.name, 'gemini', i),
-          toolName: p.functionResponse.name,
+          toolCallId: normalizeToolCallId(callId || name, 'gemini', i),
+          toolName: name,
           content: text,
         });
       }

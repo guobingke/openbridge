@@ -180,6 +180,25 @@ test('round-trip preserves system, text, tool_use, and tool_result across all 4 
   assert.equal(asAnth.tools[0].name, 'get_weather');
 });
 
+test('Gemini reserves explicit result IDs before matching other results by name', () => {
+  const req = geminiToCanonical({
+    contents: [
+      { role: 'model', parts: [
+        { functionCall: { name: 'lookup', id: 'call-1' } },
+        { functionCall: { name: 'lookup', id: 'call-2' } },
+        { functionCall: { name: 'read', id: 'call-3' } },
+      ] },
+      { role: 'user', parts: [
+        { functionResponse: { name: 'read', response: {} } },
+        { functionResponse: { name: 'lookup', response: {} } },
+        { functionResponse: { name: 'lookup', id: 'call-1', response: {} } },
+      ] },
+    ],
+  });
+  const results = canonicalToAnthropicRequest(req).messages.at(-1).content;
+  assert.deepEqual(results.map((r) => r.tool_use_id), ['call-3', 'call-2', 'call-1']);
+});
+
 test('Gemini thoughtSignature is preserved on model tool_use turns', () => {
   const gemBody = {
     contents: [

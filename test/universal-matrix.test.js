@@ -216,6 +216,31 @@ test('4x4 matrix: every client protocol talks to every backend protocol (non-str
   }
 });
 
+test('Gemini parallel calls without IDs keep matching tool results on an OpenAI backend', async () => {
+  const ctx = await setupMatrix();
+  try {
+    const cities = ['Paris', 'Tokyo'];
+    const contents = [
+      { role: 'user', parts: [{ text: 'Compare temperatures' }] },
+      { role: 'model', parts: cities.map((city) => ({ functionCall: { name: 'weather', args: { city } } })) },
+      { role: 'user', parts: [15, 19].map((temp) => ({ functionResponse: { name: 'weather', response: { temp } } })) },
+    ];
+    const res = await fetch(`${ctx.base}/v1beta/models/oai/gpt-test:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': TOKEN },
+      body: JSON.stringify({ contents }),
+    });
+    assert.equal(res.status, 200);
+    await res.json();
+    const { messages } = ctx.seen.find((r) => r.backend === 'openai').body;
+    const ids = messages.find((m) => m.role === 'assistant').tool_calls.map((c) => c.id);
+    assert.equal(new Set(ids).size, 2);
+    assert.deepEqual(messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id), ids);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('universal endpoints enforce auth, Origin, Host, and serve native model lists', async () => {
   const ctx = await setupMatrix();
   try {
