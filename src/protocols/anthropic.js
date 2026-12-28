@@ -262,12 +262,16 @@ export function canonicalToAnthropicResponse(resp, servedModel = null) {
     content,
     stop_reason: toAnthropicStopReason(resp.stopReason),
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.inputTokens,
-      output_tokens: usage.outputTokens,
-      ...(usage.cacheReadTokens ? { cache_read_input_tokens: usage.cacheReadTokens } : {}),
-      ...(usage.cacheWriteTokens ? { cache_creation_input_tokens: usage.cacheWriteTokens } : {}),
-    },
+    usage: messageUsage(usage),
+  };
+}
+
+function messageUsage(usage) {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    ...(usage.cacheReadTokens ? { cache_read_input_tokens: usage.cacheReadTokens } : {}),
+    ...(usage.cacheWriteTokens ? { cache_creation_input_tokens: usage.cacheWriteTokens } : {}),
   };
 }
 
@@ -296,10 +300,7 @@ export function createAnthropicStreamEmitter(writeChunk, { model = 'unknown', re
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: {
-            input_tokens: lastUsage.inputTokens,
-            output_tokens: lastUsage.outputTokens,
-          },
+          usage: messageUsage(lastUsage),
         },
       }),
     );
@@ -405,7 +406,7 @@ export function createAnthropicStreamEmitter(writeChunk, { model = 'unknown', re
           formatNamedSse('message_delta', {
             type: 'message_delta',
             delta: { stop_reason: toAnthropicStopReason(ev.stopReason), stop_sequence: null },
-            usage: { output_tokens: lastUsage.outputTokens },
+            usage: messageUsage(lastUsage),
           }),
         );
         writeChunk(formatNamedSse('message_stop', { type: 'message_stop' }));
@@ -491,6 +492,8 @@ export async function parseAnthropicStreamToCanonical(readable, onEvent, { signa
           usage = {
             ...usage,
             ...(parsed.usage.output_tokens !== undefined ? { outputTokens: nu.outputTokens } : {}),
+            ...(parsed.usage.cache_read_input_tokens !== undefined ? { cacheReadTokens: nu.cacheReadTokens } : {}),
+            ...(parsed.usage.cache_creation_input_tokens !== undefined ? { cacheWriteTokens: nu.cacheWriteTokens } : {}),
             ...(parsed.usage.input_tokens !== undefined ? { inputTokens: nu.inputTokens } : {}),
           };
           onEvent({ type: 'usage', usage });

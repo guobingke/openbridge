@@ -64,13 +64,20 @@ export function normalizeCanonicalUsage(raw) {
       raw.output_tokens_details?.reasoning_tokens ??
       raw.thoughtsTokenCount,
   );
+  // The IR, like Messages, keeps uncached input separate. OpenAI and
+  // Gemini instead report cache hits as a subset of the prompt.
+  const inclusive = raw.prompt_tokens != null || raw.promptTokenCount != null || raw.input_tokens_details != null;
   return {
-    inputTokens,
+    inputTokens: inclusive ? Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens) : inputTokens,
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
     reasoningTokens,
   };
+}
+
+export function promptTokens(usage) {
+  return usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
 }
 
 // Number(null) is 0, which would turn "not set" into temperature 0.

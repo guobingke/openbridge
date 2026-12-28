@@ -5,6 +5,7 @@ import {
   createCanonicalResponse,
   createResponseId,
   normalizeCanonicalUsage,
+  promptTokens,
   toOpenaiFinishReason,
 } from './ir.js';
 import { consumeSseStream, formatNamedSse, safeParseJsonObject } from './sse.js';
@@ -299,9 +300,9 @@ export function canonicalToOpenaiChatResponse(resp, servedModel = null) {
       },
     ],
     usage: {
-      prompt_tokens: usage.inputTokens,
+      prompt_tokens: promptTokens(usage),
       completion_tokens: usage.outputTokens,
-      total_tokens: usage.inputTokens + usage.outputTokens,
+      total_tokens: promptTokens(usage) + usage.outputTokens,
     },
   };
 }
@@ -386,9 +387,9 @@ export function createOpenaiChatStreamEmitter(writeChunk, { model = 'unknown', r
           formatNamedSse(
             null,
             chunk({}, toOpenaiFinishReason(ev.stopReason), {
-              prompt_tokens: lastUsage.inputTokens,
+              prompt_tokens: promptTokens(lastUsage),
               completion_tokens: lastUsage.outputTokens,
-              total_tokens: lastUsage.inputTokens + lastUsage.outputTokens,
+              total_tokens: promptTokens(lastUsage) + lastUsage.outputTokens,
             }),
           ),
         );

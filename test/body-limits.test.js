@@ -4,9 +4,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 
-import { startProxy } from '../src/proxy.js';
+import { readBody, startProxy } from '../src/proxy.js';
 
 const MODEL = 'test-model';
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -380,3 +381,101 @@ for (const route of UNIVERSAL_ROUTES) {
     assert.equal(upstream.calls, 0);
   });
 }
+
+// Issue #246: readBody must normalize limit and idle-timeout values itself so
+// direct callers passing non-object opts or invalid field values fail closed
+// to the 32 MiB / 30 s defaults instead of disabling limits or timing out in 1 ms.
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+const DEFAULT_BODY_IDLE_TIMEOUT_MS = 30000;
+
+function makeFakeReq(headers = {}) {
+  const req = new EventEmitter();
+  req.headers = headers;
+  req.pause = () => {};
+  return req;
+}
+
+function captureSetTimeoutDelays(t) {
+  const delays = [];
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout;
+  });
+  return delays;
+}
+
+test('readBody normalizes non-object opts (including legacy readBody(req, 123)) to safe defaults', async (t) => {
+  const delays = captureSetTimeoutDelays(t);
+  const nonObjectOpts = [123, '64', null, undefined, false, () => {}];
+  for (const opts of nonObjectOpts) {
+    const label = typeof opts === 'function' ? 'function' : String(opts);
+    const oversized = makeFakeReq({ 'content-length': String(DEFAULT_MAX_BODY_BYTES + 1) });
+    await assert.rejects(
+      () => readBody(oversized, opts),
+      (err) => err.statusCode === 413 && err.message.includes(`${DEFAULT_MAX_BODY_BYTES}-byte limit`),
+      `expected 32 MiB rejection for opts=${label}`,
+    );
+
+    delays.length = 0;
+    const req = makeFakeReq();
+    const bodyPromise = readBody(req, opts);
+    req.emit('data', Buffer.from('ok'));
+    req.emit('end');
+    assert.equal(await bodyPromise, 'ok', `expected body read for opts=${label}`);
+    assert.deepEqual(delays, [DEFAULT_BODY_IDLE_TIMEOUT_MS], `expected 30 s timer for opts=${label}`);
+  }
+});
+
+test('readBody fails closed to defaults for invalid maxBodyBytes field values', async () => {
+  const invalidValues = [NaN, Infinity, -Infinity, null, 0, -1, 1.5, 'not-a-number', ''];
+  for (const maxBodyBytes of invalidValues) {
+    const req = makeFakeReq({ 'content-length': String(DEFAULT_MAX_BODY_BYTES + 1) });
+    const promise = readBody(req, { maxBodyBytes });
+    // If an invalid limit disables the Content-Length check, end the stream
+    // so the test fails promptly on the assertion instead of hanging.
+    queueMicrotask(() => req.emit('end'));
+    await assert.rejects(
+      () => promise,
+      (err) => err.statusCode === 413 && err.message.includes(`${DEFAULT_MAX_BODY_BYTES}-byte limit`),
+      `expected 32 MiB rejection for maxBodyBytes=${String(maxBodyBytes)}`,
+    );
+  }
+});
+
+test('readBody fails closed to default idle timeout for invalid bodyIdleTimeoutMs field values', async (t) => {
+  const delays = captureSetTimeoutDelays(t);
+  const invalidValues = [NaN, Infinity, -Infinity, null, 0, -1, 1.5, 'not-a-number', '', 2147483648];
+  for (const bodyIdleTimeoutMs of invalidValues) {
+    delays.length = 0;
+    const req = makeFakeReq();
+    const promise = readBody(req, { bodyIdleTimeoutMs });
+    req.emit('data', Buffer.from('ok'));
+    req.emit('end');
+    assert.equal(await promise, 'ok');
+    assert.deepEqual(
+      delays,
+      [DEFAULT_BODY_IDLE_TIMEOUT_MS],
+      `expected 30 s timer for bodyIdleTimeoutMs=${String(bodyIdleTimeoutMs)}`,
+    );
+  }
+});
+
+test('readBody honors valid explicit limit and idle timeout values', async (t) => {
+  const oversized = makeFakeReq({ 'content-length': '65' });
+  await assert.rejects(
+    () => readBody(oversized, { maxBodyBytes: 64 }),
+    (err) => err.statusCode === 413 && err.message.includes('64-byte limit'),
+  );
+
+  const delays = captureSetTimeoutDelays(t);
+  const req = makeFakeReq();
+  const promise = readBody(req, { maxBodyBytes: '64', bodyIdleTimeoutMs: 250 });
+  req.emit('data', Buffer.from('ok'));
+  req.emit('end');
+  assert.equal(await promise, 'ok');
+  assert.deepEqual(delays, [250]);
+});

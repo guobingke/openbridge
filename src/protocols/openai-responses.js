@@ -9,6 +9,7 @@ import {
   createCanonicalResponse,
   createResponseId,
   normalizeCanonicalUsage,
+  promptTokens,
 } from './ir.js';
 import { consumeSseStream, formatNamedSse, safeParseJsonObject } from './sse.js';
 import {
@@ -428,9 +429,9 @@ export function canonicalToOpenaiResponsesResponse(resp, servedModel = null, too
     model: servedModel || resp.model || 'unknown',
     output,
     usage: {
-      input_tokens: usage.inputTokens,
+      input_tokens: promptTokens(usage),
       output_tokens: usage.outputTokens,
-      total_tokens: usage.inputTokens + usage.outputTokens,
+      total_tokens: promptTokens(usage) + usage.outputTokens,
     },
   };
 }
@@ -457,9 +458,9 @@ export function createOpenaiResponsesStreamEmitter(writeChunk, { model = 'unknow
     model,
     output,
     usage: {
-      input_tokens: lastUsage.inputTokens,
+      input_tokens: promptTokens(lastUsage),
       output_tokens: lastUsage.outputTokens,
-      total_tokens: lastUsage.inputTokens + lastUsage.outputTokens,
+      total_tokens: promptTokens(lastUsage) + lastUsage.outputTokens,
     },
   });
 

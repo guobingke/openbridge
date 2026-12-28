@@ -8,6 +8,7 @@ import {
   createCanonicalResponse,
   createResponseId,
   normalizeCanonicalUsage,
+  promptTokens,
   toGeminiFinishReason,
 } from './ir.js';
 import { clampEffort, effortFromBudget } from './effort.js';
@@ -282,9 +283,9 @@ export function canonicalToGeminiResponse(resp, servedModel = null) {
       },
     ],
     usageMetadata: {
-      promptTokenCount: usage.inputTokens,
+      promptTokenCount: promptTokens(usage),
       candidatesTokenCount: usage.outputTokens,
-      totalTokenCount: usage.inputTokens + usage.outputTokens,
+      totalTokenCount: promptTokens(usage) + usage.outputTokens,
       ...(usage.cacheReadTokens ? { cachedContentTokenCount: usage.cacheReadTokens } : {}),
       ...(usage.reasoningTokens ? { thoughtsTokenCount: usage.reasoningTokens } : {}),
     },
@@ -311,9 +312,9 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
     };
     if (usage) {
       body.usageMetadata = {
-        promptTokenCount: usage.inputTokens,
+        promptTokenCount: promptTokens(usage),
         candidatesTokenCount: usage.outputTokens,
-        totalTokenCount: usage.inputTokens + usage.outputTokens,
+        totalTokenCount: promptTokens(usage) + usage.outputTokens,
       };
     }
     writeChunk(formatNamedSse(null, body));

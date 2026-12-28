@@ -89,7 +89,11 @@ export function buildOpencodeConfigContent({ existing = '', baseUrl, models = []
 }
 
 function hasFlag(args, names) {
-  return (args || []).some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
+  for (const a of args || []) {
+    if (a === '--') break;
+    if (names.some((n) => a === n || a.startsWith(`${n}=`))) return true;
+  }
+  return false;
 }
 
 /** Read a CLI's major version, or null when it can't be determined. */
@@ -245,14 +249,24 @@ export const CLIENT_ADAPTERS = Object.freeze({
       }),
     }),
     detectVersion: detectMajorVersion,
-    // The model comes from the config above, because v2's TUI has no --model.
-    // v2 also attaches to a shared background server by default. That server
+    // v2's TUI has no --model, so TUI launches rely on the config above.
+    // `opencode run` does accept `-m`, which is needed to override the model
+    // stored on a continued session (e.g. `opencode run --continue`).
+    // v2 also attaches to a shared background server by default; that server
     // never sees this session's config, so ask for a private one.
-    buildArgs: ({ args = [], majorVersion = null }) => {
+    buildArgs: ({ args = [], model = null, explicitModel = false, majorVersion = null }) => {
       const run = args[0] === 'run';
       const tui = !args.length || args[0].startsWith('-') || /[\\/.]/.test(args[0]);
-      if (!(majorVersion >= 2) || !(run || tui) || hasFlag(args, ['--standalone', '--server'])) return [...args];
-      return run ? ['run', '--standalone', ...args.slice(1)] : ['--standalone', ...args];
+      const standalone = majorVersion >= 2 && (run || tui) && !hasFlag(args, ['--standalone', '--server']);
+      const runModel = run && explicitModel && model && !hasFlag(args, ['-m', '--model']);
+      if (run) {
+        const extra = [
+          ...(standalone ? ['--standalone'] : []),
+          ...(runModel ? ['-m', `openbridge/${model}`] : []),
+        ];
+        return extra.length ? ['run', ...extra, ...args.slice(1)] : [...args];
+      }
+      return standalone ? ['--standalone', ...args] : [...args];
     },
   },
   aider: {

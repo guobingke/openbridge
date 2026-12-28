@@ -3,6 +3,9 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createAnthropicStreamEmitter } from '../src/protocols/anthropic.js';
+import { createGeminiStreamEmitter } from '../src/protocols/gemini.js';
+import { createOpenaiChatStreamEmitter } from '../src/protocols/openai-chat.js';
 import { createOpenaiResponsesStreamEmitter } from '../src/protocols/openai-responses.js';
 import {
   anthropicResponseToCanonical,
@@ -246,6 +249,51 @@ test('Responses JSON keeps reasoning summaries between the surrounding text bloc
   const response = canonicalToOpenaiResponsesResponse({ content });
   assert.deepEqual(response.output.map(item => item.type), ['message', 'reasoning', 'message']);
   assert.deepEqual(openaiResponsesResponseToCanonical(response).content, content);
+});
+
+const splitUsage = { input_tokens: 2, cache_read_input_tokens: 16000, cache_creation_input_tokens: 800, output_tokens: 5 };
+
+test('translated responses count cache reads and writes in the full prompt', () => {
+  const resp = anthropicResponseToCanonical({ content: [], usage: splitUsage });
+  assert.deepEqual(canonicalToAnthropicResponse(resp).usage, splitUsage);
+  assert.equal(canonicalToOpenaiChatResponse(resp).usage.prompt_tokens, 16802);
+  assert.equal(canonicalToOpenaiResponsesResponse(resp).usage.total_tokens, 16807);
+  assert.equal(canonicalToGeminiResponse(resp).usageMetadata.promptTokenCount, 16802);
+});
+
+test('inclusive prompt counts are not inflated on round trips', () => {
+  for (const resp of [
+    openaiChatResponseToCanonical({ choices: [], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 } } }),
+    openaiResponsesResponseToCanonical({ output: [], usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 80 } } }),
+    geminiResponseToCanonical({ candidates: [], usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80 } }),
+  ]) {
+    assert.equal(canonicalToOpenaiChatResponse(resp).usage.prompt_tokens, 100);
+    assert.equal(canonicalToAnthropicResponse(resp).usage.input_tokens, 20);
+  }
+});
+
+function usageStream(createEmitter, early = false) {
+  const chunks = [];
+  const { emit } = createEmitter(chunk => chunks.push(chunk));
+  emit({ type: 'start', usage: early ? splitUsage : undefined });
+  emit({ type: 'text_delta', text: 'pong' });
+  emit({ type: 'done', stopReason: 'end_turn', usage: splitUsage });
+  return chunks.join('').split('\n')
+    .filter(line => line.startsWith('data: {'))
+    .map(line => JSON.parse(line.slice(6)));
+}
+
+test('streamed prompt totals include cache tokens even when usage arrives at done', () => {
+  assert.equal(usageStream(createOpenaiChatStreamEmitter).at(-1).usage.total_tokens, 16807);
+  assert.equal(usageStream(createOpenaiResponsesStreamEmitter).at(-1).response.usage.input_tokens, 16802);
+  assert.equal(usageStream(createGeminiStreamEmitter).at(-1).usageMetadata.totalTokenCount, 16807);
+});
+
+test('Messages streams keep separate input and cache counts at start or at completion', () => {
+  const early = usageStream(createAnthropicStreamEmitter, true);
+  assert.equal(early[0].message.usage.cache_read_input_tokens, 16000);
+  const late = usageStream(createAnthropicStreamEmitter);
+  assert.deepEqual(late.find(event => event.type === 'message_delta').usage, splitUsage);
 });
 
 test('response round-trips preserve text, tool_use, and usage', () => {

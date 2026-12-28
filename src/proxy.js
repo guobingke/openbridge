@@ -2396,11 +2396,10 @@ function declaredContentLength(req) {
  * crosses the limit; the request is paused instead of destroyed so the caller
  * can still deliver a complete 413 response on the same socket.
  */
-function readBody(req, opts = {}) {
-  const {
-    maxBodyBytes: limit = DEFAULT_MAX_BODY_BYTES,
-    bodyIdleTimeoutMs = DEFAULT_BODY_IDLE_TIMEOUT_MS,
-  } = opts && typeof opts === 'object' ? opts : {};
+export function readBody(req, opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : null;
+  const limit = positiveInt(options?.maxBodyBytes) ?? DEFAULT_MAX_BODY_BYTES;
+  const bodyIdleTimeoutMs = timerMs(options?.bodyIdleTimeoutMs) ?? DEFAULT_BODY_IDLE_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const tooLarge = () => httpError(413, `OpenBridge: request body exceeds the ${limit}-byte limit`);
     const declared = declaredContentLength(req);
