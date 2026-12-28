@@ -19,13 +19,17 @@ export async function consumeSseStream(readable, onEvent, { signal = null } = {}
     if (data || event !== 'message') onEvent({ event, data });
   };
 
+  // A CR ends a line immediately, even when the LF of a CRLF arrives later.
+  let previousWasCR = false;
   const processText = (chunk) => {
-    buffer += chunk;
+    if (!chunk) return;
+    const text = previousWasCR && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
+    previousWasCR = chunk.endsWith('\r');
+    buffer += text.replace(/\r\n?/g, '\n');
     let idx;
     while ((idx = buffer.indexOf('\n')) !== -1) {
-      let line = buffer.slice(0, idx);
+      const line = buffer.slice(0, idx);
       buffer = buffer.slice(idx + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
       if (line === '') {
         flushFrame();
       } else if (line.startsWith(':')) {
@@ -42,7 +46,7 @@ export async function consumeSseStream(readable, onEvent, { signal = null } = {}
   if (typeof readable === 'string') {
     processText(readable);
     if (buffer.length) {
-      const line = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+      const line = buffer;
       if (line.startsWith('data:')) {
         const val = line.slice(5);
         dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
@@ -85,7 +89,7 @@ export async function consumeSseStream(readable, onEvent, { signal = null } = {}
   const tail = decoder.decode();
   if (tail) processText(tail);
   if (buffer.length) {
-    const line = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+    const line = buffer;
     if (line.startsWith('data:')) {
       const val = line.slice(5);
       dataLines.push(val.startsWith(' ') ? val.slice(1) : val);

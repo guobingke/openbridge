@@ -135,6 +135,72 @@ test('unclosed inline backtick resets on blank line so later real tool call stil
   assert.deepEqual(res.toolCalls[0].input, { command: 'ls' });
 });
 
+test('a closing tag inside a JSON string is data even across escaped and split characters', () => {
+  const command = 'echo "quoted" \\ </openbridge_tool_call> after';
+  const block = '<openbridge_tool_call>' + JSON.stringify({ name: 'Bash', input: { command } }) + '</openbridge_tool_call>';
+  const full = 'Before. ' + block + ' After.';
+  for (const chunks of [[full], [...full]]) {
+    const result = parseWithChunks(chunks);
+    assert.equal(result.text, 'Before.  After.');
+    assert.equal(result.malformed.length, 0);
+    assert.deepEqual(result.toolCalls.map((call) => call.input), [{ command }]);
+  }
+  assert.deepEqual(parseServeToolCalls(full, ['Bash']).toolCalls[0].input, { command });
+});
+
+test('an oversized tag is discarded before EOF and the following narration survives', () => {
+  const text = [];
+  const calls = [];
+  const parser = createServeToolTagParser({
+    tools: ['Bash'],
+    onText: (part) => text.push(part),
+    onToolCall: (call) => calls.push(call),
+  });
+  parser.push('Before. <openbridge_tool_call>{"name":"Bash","input":{"command":"');
+  for (let i = 0; i < 65; i++) parser.push('x'.repeat(4096));
+  assert.match(text.join(''), /oversized/);
+  parser.push('"}}</openbridge_');
+  parser.push('tool_call> After.');
+  parser.flush();
+  assert.equal(calls.length, 0);
+  assert.ok(text.join('').endsWith(' After.'));
+  assert.doesNotMatch(text.join(''), /xxxx|{"name"/);
+  const full = '<openbridge_tool_call>{"name":"Bash","input":{"command":"' + 'x'.repeat(256 * 1024) +
+    '"}}</openbridge_tool_call> After.';
+  const buffered = parseServeToolCalls(full, ['Bash']);
+  assert.equal(buffered.toolCalls.length, 0);
+  assert.match(buffered.text, /oversized.*After\./);
+  assert.doesNotMatch(buffered.text, /xxxx/);
+});
+
+test('an oversized object without a closing tag preserves a separate line of prose at EOF', () => {
+  const chunks = ['<openbridge_tool_call>{"name":"Bash","input":{"command":"', 'x'.repeat(256 * 1024),
+    '"}}\nAfter', ' the call.'];
+  const result = parseWithChunks(chunks);
+  assert.equal(result.toolCalls.length, 0);
+  assert.match(result.text, /oversized.*\nAfter the call\.$/s);
+  assert.doesNotMatch(result.text, /xxxx|{"name"/);
+});
+
+test('buffered malformed tags yield a notice without leaking payloads or losing surrounding text', () => {
+  const malformed = '<openbridge_tool_call>{bad payload}</openbridge_tool_call>';
+  const valid = '<openbridge_tool_call>{"name":"Bash","input":{"command":"ls"}}</openbridge_tool_call>';
+  for (const suffix of ['', valid]) {
+    const result = parseServeToolCalls('Before. ' + malformed + ' After.' + suffix, ['Bash']);
+    assert.match(result.text, /Before\..*ignored malformed.*After\./s);
+    assert.doesNotMatch(result.text, /bad payload/);
+    assert.equal(result.toolCalls.length, suffix ? 1 : 0);
+  }
+  assert.doesNotMatch(parseServeToolCalls(malformed, []).text, /bad payload/);
+});
+
+test('a missing closing tag after a complete object preserves the visible suffix without executing it', () => {
+  const result = parseServeToolCalls('Before. <openbridge_tool_call>{"name":"Bash","input":{}}\nAfter.', ['Bash']);
+  assert.equal(result.toolCalls.length, 0);
+  assert.match(result.text, /Before\..*truncated.*After\./s);
+  assert.doesNotMatch(result.text, /"name"/);
+});
+
 test('partial open tag prefix flushes cleanly at EOF with zero silent loss', () => {
   const res = parseWithChunks(['Comparing x <', 'open', 'bridge_']);
   assert.equal(res.text, 'Comparing x <openbridge_');
@@ -436,5 +502,16 @@ test('serve lane emits a visible warning when a malformed or unknown tool tag is
     .map((e) => e.data.delta.text)
     .join('');
   assert.match(text, /ignored malformed or unknown <openbridge_tool_call> tag/);
+  assert.doesNotMatch(text, /"name":"WebFetch"/);
   assert.ok(logs.some((l) => l.includes('ignored malformed or unknown tool tag')));
+  const buffered = await streamRequest(proxy.port, {
+    model: 'claude-code/console-freepi/deepseek-v4.1-flash',
+    stream: false,
+    max_tokens: 128,
+    tools: [{ name: 'ToolSearch', input_schema: { type: 'object' } }],
+    messages: [{ role: 'user', content: 'fetch docs' }],
+  });
+  assert.equal(buffered.status, 200);
+  assert.match(buffered.raw, /ignored malformed or unknown/);
+  assert.doesNotMatch(buffered.raw, /example\.com/);
 });

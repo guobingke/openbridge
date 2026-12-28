@@ -250,3 +250,133 @@ test('count_tokens applies inline image guardrails too', async (t) => {
   assert.ok(accepted.json().input_tokens > 0);
   assert.equal(upstream.calls, 0);
 });
+
+// Universal ingress routes (/v1/responses, /v1/chat/completions, Gemini) must
+// honor the same body size and idle-timeout limits as /v1/messages (#238).
+const UNIVERSAL_ROUTES = [
+  {
+    name: '/v1/responses',
+    path: '/v1/responses',
+    body: (text = 'hi') => ({ model: `p1/${MODEL}`, input: text }),
+    assertError: (parsed) => {
+      assert.equal(parsed.error.type, 'invalid_request_error');
+      assert.equal(typeof parsed.error.message, 'string');
+      assert.ok(parsed.error.message.length > 0);
+      return parsed.error;
+    },
+  },
+  {
+    name: '/v1/chat/completions',
+    path: '/v1/chat/completions',
+    body: (text = 'hi') => ({ model: `p1/${MODEL}`, messages: [{ role: 'user', content: text }] }),
+    assertError: (parsed) => {
+      assert.equal(parsed.error.type, 'invalid_request_error');
+      assert.equal(typeof parsed.error.message, 'string');
+      assert.ok(parsed.error.message.length > 0);
+      return parsed.error;
+    },
+  },
+  {
+    name: 'Gemini generateContent',
+    path: `/v1beta/models/${encodeURIComponent(`p1/${MODEL}`)}:generateContent`,
+    body: (text = 'hi') => ({ contents: [{ role: 'user', parts: [{ text }] }] }),
+    assertError: (parsed, status) => {
+      assert.equal(parsed.error.code, status);
+      assert.equal(typeof parsed.error.message, 'string');
+      assert.ok(parsed.error.message.length > 0);
+      return parsed.error;
+    },
+  },
+];
+
+for (const route of UNIVERSAL_ROUTES) {
+  test(`${route.name}: a split request body arriving within the idle timeout succeeds`, async (t) => {
+    const { proxy, upstream } = await startTestProxy(t, { recordStats: false });
+    const payload = JSON.stringify(route.body('Say hi.'));
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxy.port,
+          path: route.path,
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(payload),
+          },
+        },
+        (r) => {
+          const parts = [];
+          r.on('data', (c) => parts.push(c));
+          r.on('end', () => resolve({ status: r.statusCode, text: Buffer.concat(parts).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      req.write(payload.slice(0, 16));
+      const timer = setTimeout(() => {
+        if (!req.destroyed) req.end(payload.slice(16));
+      }, 50);
+      req.once('close', () => clearTimeout(timer));
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(upstream.calls, 1);
+  });
+
+  test(`${route.name}: a stalled upload gets a complete 408 before the socket closes`, async (t) => {
+    const { proxy, upstream } = await startTestProxy(t, {
+      recordStats: false,
+      stateEnv: { OPENBRIDGE_BODY_IDLE_TIMEOUT_MS: '50' },
+    });
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxy.port,
+          path: route.path,
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        },
+        resolve,
+      );
+      req.on('error', reject);
+      req.setTimeout(2000, () => req.destroy(new Error('no upload deadline')));
+      req.write('{"model":'); // no end: wait for the proxy to close first
+    });
+    let text = '';
+    for await (const chunk of res) text += chunk;
+    assert.equal(res.statusCode, 408);
+    assert.equal(res.headers.connection, 'close');
+    const error = route.assertError(JSON.parse(text), 408);
+    assert.match(error.message, /timed out/);
+    assert.equal(upstream.calls, 0);
+    assert.equal((await request(proxy.port, { path: route.path, body: route.body() })).status, 200);
+  });
+
+  test(`${route.name}: oversized Content-Length and streamed bodies are rejected with 413`, async (t) => {
+    const { proxy, upstream } = await startTestProxy(t, {
+      recordStats: false,
+      stateEnv: { OPENBRIDGE_MAX_BODY_BYTES: '64' },
+    });
+    const oversized = JSON.stringify(route.body('x'.repeat(256)));
+    const declaredRes = await request(proxy.port, {
+      path: route.path,
+      body: oversized,
+      headers: { 'content-length': Buffer.byteLength(oversized) },
+    });
+    assert.equal(declaredRes.status, 413);
+    assert.equal(declaredRes.headers.connection, 'close');
+    assert.match(route.assertError(declaredRes.json(), 413).message, /64-byte limit/);
+
+    const chunk = 'y'.repeat(40);
+    const streamedRes = await request(proxy.port, {
+      path: route.path,
+      chunks: [chunk, chunk, chunk, chunk],
+    });
+    assert.equal(streamedRes.status, 413);
+    assert.equal(streamedRes.headers.connection, 'close');
+    assert.match(route.assertError(streamedRes.json(), 413).message, /64-byte limit/);
+
+    await delay(50);
+    assert.equal(upstream.calls, 0);
+  });
+}

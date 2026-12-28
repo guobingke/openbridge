@@ -220,6 +220,13 @@ rejected before any item is dispatched. Tool arguments must be JSON objects
 (or JSON strings encoding objects) on both the MCP and prompt-tag paths;
 invalid arguments fail instead of being handed to the client as empty input.
 
+The prompt-tag parser tracks JSON strings across chunks so a closing marker
+inside an argument stays part of the argument. It retains at most 256 Ki
+UTF-16 code units of tag text between chunks. Oversized calls are discarded
+through the closing marker. Malformed and truncated tags produce a notice
+instead of exposing their payload. A separate line of narration after a
+complete object can survive a missing closing marker.
+
 When the route is not a free `opencode` model, `src/serve-tool-bridge.js` runs
 an in-process loopback MCP server. `startOpencodeServer` merges
 `mcp.servers.openbridge` and the hidden `openbridge` agent into

@@ -296,8 +296,11 @@ keyless public lane.
   `tool_use` blocks. Free `opencode` models and older/injected serve setups use
   the prompt fallback: Claude Code's tool definitions and full conversation
   history are serialized into the serve prompt, and tagged
-  `<openbridge_tool_call>` replies become native `tool_use` blocks. The newest
-  user turn and instruction reminders are preserved; when the budget is tight,
+  `<openbridge_tool_call>` replies become native `tool_use` blocks. If a tag
+  is malformed, incomplete or exceeds 262,144 characters, OpenBridge skips
+  the call. Retry with a smaller input or a model that supports the native
+  tool bridge. The newest user turn and instruction reminders are preserved.
+  When the budget is tight,
   tool schemas and older turns are compressed first. If a model tries to call
   an OpenCode built-in tool instead, the permission is auto-rejected and
   reported as `SERVE_PERMISSION_REJECTED`; raise

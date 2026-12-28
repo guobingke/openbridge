@@ -1717,7 +1717,7 @@ test('parseServeToolCalls tolerates case/prefix tool names and salvages common J
   assert.equal(parsed.toolCalls.length, 1);
   assert.equal(parsed.toolCalls[0].name, 'Bash');
   assert.deepEqual(parsed.toolCalls[0].input, { command: 'ls -la' });
-  assert.equal(parsed.text, 'Checking.');
+  assert.equal(parsed.text, 'Checking.  [OpenBridge: ignored malformed or unknown <openbridge_tool_call> tag.]');
 });
 
 test('serveChat rejects invalid tagged arguments and deletes the session before a later successful turn', async () => {

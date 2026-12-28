@@ -163,10 +163,11 @@ export function formatProtocolError(protocol, status, message, type = 'api_error
 }
 
 /** Write a protocol-native JSON error response safely. */
-export function sendProtocolError(res, protocol, status, message, type = 'api_error', { retryable = true, code = null } = {}) {
-  if (!res || res.headersSent || res.writableEnded) return;
+export function sendProtocolError(res, protocol, status, message, type = 'api_error', { retryable = true, code = null, extraHeaders = null } = {}) {
+  if (!res || res.headersSent || res.writableEnded || res.destroyed) return;
   // The Anthropic and OpenAI SDKs honor this header.
-  res.writeHead(status, retryable ? JSON_HDR : { ...JSON_HDR, 'x-should-retry': 'false' });
+  const baseHeaders = retryable ? JSON_HDR : { ...JSON_HDR, 'x-should-retry': 'false' };
+  res.writeHead(status, extraHeaders ? { ...baseHeaders, ...extraHeaders } : baseHeaders);
   res.end(JSON.stringify(formatProtocolError(protocol, status, message, type, code)));
 }
 
