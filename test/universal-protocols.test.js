@@ -4,8 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnthropicStreamEmitter } from '../src/protocols/anthropic.js';
-import { createGeminiStreamEmitter } from '../src/protocols/gemini.js';
-import { createOpenaiChatStreamEmitter } from '../src/protocols/openai-chat.js';
+import { createGeminiStreamEmitter, parseGeminiStreamToCanonical } from '../src/protocols/gemini.js';
+import { createOpenaiChatStreamEmitter, parseOpenaiChatStreamToCanonical } from '../src/protocols/openai-chat.js';
 import { createOpenaiResponsesStreamEmitter } from '../src/protocols/openai-responses.js';
 import {
   anthropicResponseToCanonical,
@@ -271,6 +271,22 @@ test('Responses JSON keeps reasoning summaries between the surrounding text bloc
 });
 
 const splitUsage = { input_tokens: 2, cache_read_input_tokens: 16000, cache_creation_input_tokens: 800, output_tokens: 5 };
+
+test('Responses streams keep provider truncation and filtering reasons', async () => {
+  for (const [parse, frame, reason] of [
+    [parseOpenaiChatStreamToCanonical, { choices: [{ delta: {}, finish_reason: 'length' }] }, 'max_output_tokens'],
+    [parseGeminiStreamToCanonical, { candidates: [{ finishReason: 'MAX_TOKENS' }] }, 'max_output_tokens'],
+    [parseGeminiStreamToCanonical, { candidates: [{ finishReason: 'SAFETY' }] }, 'content_filter'],
+  ]) {
+    const events = [];
+    const { emit } = createOpenaiResponsesStreamEmitter(chunk => events.push(JSON.parse(chunk.split('data: ')[1])));
+    await parse(new Response('data: ' + JSON.stringify(frame) + '\n\n').body, emit);
+    const last = events.at(-1);
+    assert.equal(last.type, 'response.incomplete');
+    assert.equal(last.response.status, 'incomplete');
+    assert.equal(last.response.incomplete_details.reason, reason);
+  }
+});
 
 test('translated responses count cache reads and writes in the full prompt', () => {
   const resp = anthropicResponseToCanonical({ content: [], usage: splitUsage });

@@ -1335,9 +1335,14 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
   await bridge.ensureStarted();
   t.after(() => bridge.close());
   const calls = [];
+  let bothReceived;
+  const received = new Promise((resolve) => { bothReceived = resolve; });
   const detach = bridge.registerSession('ses_duplicate', {
     tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
-    onToolCall: (call) => calls.push(call),
+    onToolCall: (call) => {
+      calls.push(call);
+      if (calls.length === 2) bothReceived();
+    },
   });
   const firstController = new AbortController();
   const secondController = new AbortController();
@@ -1362,8 +1367,10 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
     { signal: secondController.signal },
   );
   const settled = Promise.all([first.then((response) => response.json()), second.then((response) => response.json())]);
+  let timer;
   try {
-    for (let i = 0; i < 50 && calls.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    const deadline = new Promise((resolve) => { timer = setTimeout(resolve, 4000); });
+    await Promise.race([received, settled, deadline]);
     assert.equal(calls.length, 2, 'both duplicate calls reached the active session');
     detach();
     const [firstJson, secondJson] = await settled;
@@ -1374,6 +1381,7 @@ test('serve tool bridge settles duplicate JSON-RPC ids independently on detach',
     assert.equal(firstJson.result.isError, true);
     assert.equal(secondJson.result.isError, true);
   } finally {
+    clearTimeout(timer);
     firstController.abort();
     secondController.abort();
     await settled.catch(() => {});

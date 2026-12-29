@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { CHAT_ARGS, TASK_PROMPT, findSession, gradeTask, setupChat, setupTask } from './live-long.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -171,16 +172,31 @@ async function runRoute(client, backend) {
   return { client, backend, ok, code, seconds: Math.round((Date.now() - started) / 1000), requests, note, dir };
 }
 
-const positional = process.argv.slice(2).filter(a => !a.startsWith('--'));
-const pick = (value, all) => (value ? value.split(',') : Object.keys(all));
+const { values, positionals: positional } = parseArgs({
+  allowPositionals: true,
+  options: {
+    help: { type: 'boolean', short: 'h' },
+    parallel: { type: 'string', default: '3' },
+    effort: { type: 'string' },
+    test: { type: 'string', default: 'files' },
+  },
+});
+if (values.help) {
+  console.log('Usage: node scripts/live-matrix.mjs [clients] [backends] [--test=files|task|chat] [--effort=LEVEL] [--parallel=N]');
+  console.log('Clients: ' + Object.keys(CLIENTS).join(', ') + '. Backends: ' + Object.keys(MODELS).join(', ') + '.');
+  console.log('Runs use account quota. --parallel must be a positive integer (default: 3).');
+  process.exit(0);
+}
+if (positional.length > 2) throw new Error('Expected at most two lists: clients and backends.');
+const pick = (value, all) => (value === undefined ? Object.keys(all) : value.split(','));
 const clients = pick(positional[0], CLIENTS);
 const backends = pick(positional[1], MODELS);
-for (const c of clients) if (!CLIENTS[c]) throw new Error(`Unknown client ${c}`);
-for (const b of backends) if (!MODELS[b]) throw new Error(`Unknown backend ${b}`);
-const parallel = Number(process.argv.find(a => a.startsWith('--parallel='))?.split('=')[1] || 3);
-
-const effort = process.argv.find(a => a.startsWith('--effort='))?.split('=')[1] || null;
-const test = process.argv.find(a => a.startsWith('--test='))?.split('=')[1] || 'files';
+for (const c of clients) if (!Object.hasOwn(CLIENTS, c)) throw new Error(`Unknown client ${c}`);
+for (const b of backends) if (!Object.hasOwn(MODELS, b)) throw new Error(`Unknown backend ${b}`);
+const parallel = Number(values.parallel);
+if (!Number.isSafeInteger(parallel) || parallel < 1) throw new Error('--parallel must be a positive integer');
+const { effort, test } = values;
+if (effort === '') throw new Error('--effort requires a value');
 if (!['files', 'task', 'chat'].includes(test)) throw new Error(`Unknown test ${test}`);
 
 const queue = clients.flatMap(c => backends.map(b => [c, b]));

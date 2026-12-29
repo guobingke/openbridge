@@ -9,6 +9,7 @@ import {
   createCanonicalResponse,
   createResponseId,
   normalizeCanonicalUsage,
+  normalizeStopReason,
   promptTokens,
 } from './ir.js';
 import { consumeSseStream, formatNamedSse, safeParseJsonObject } from './sse.js';
@@ -574,8 +575,9 @@ export function createOpenaiResponsesStreamEmitter(writeChunk, { model = 'unknow
         closeTextItem();
         for (const entry of toolEntries.values()) closeToolItem(entry);
         finished = true;
-        if (ev.stopReason === 'max_tokens' || ev.stopReason === 'content_filter') {
-          const reason = ev.stopReason === 'max_tokens' ? 'max_output_tokens' : 'content_filter';
+        const stopReason = normalizeStopReason(ev.stopReason);
+        if (stopReason === 'max_tokens' || stopReason === 'content_filter') {
+          const reason = stopReason === 'max_tokens' ? 'max_output_tokens' : 'content_filter';
           writeChunk(formatNamedSse('response.incomplete', {
             type: 'response.incomplete',
             response: { ...baseResp('incomplete', outputItems), incomplete_details: { reason } },
