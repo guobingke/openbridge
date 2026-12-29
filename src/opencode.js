@@ -23,7 +23,8 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
 import { OPENCODE_BUILTIN_TOOL_PERMISSIONS, SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, parseServeToolArguments } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
-import { extractContextTokens, extractOutputTokens, hasOverrideConflict } from './context.js';
+import { extractContextTokens, hasOverrideConflict } from './context.js';
+import { modelCapabilities } from './model-capabilities.js';
 import { redactUrl } from './redact.js';
 export { createModelContextResolver, resolveModelContextInfoFromModels } from './context-resolver.js';
 
@@ -826,11 +827,10 @@ export function modelIdsFromCache(modelsCache, { provider } = {}) {
         name: m.name || id,
         provider,
         free,
-        tools: m.tool_call ?? m.capabilities?.tools?.supported ?? true,
+        ...modelCapabilities(m),
         context,
         contextSource: context === null ? 'unknown' : 'models-dev',
         upstreamContextTokens: context ?? null,
-        outputTokens: extractOutputTokens(m),
         source: 'cache',
       });
     }
@@ -887,11 +887,10 @@ export async function fetchZenModels({ baseUrl = ZEN_BASE_URL, token, timeoutMs 
           name: m.name || m.id,
           provider: providerId,
           free,
-          tools: m.capabilities?.tools?.supported ?? m.tool_call ?? true,
+          ...modelCapabilities(m),
           context,
           contextSource: context === null ? 'unknown' : 'provider-models',
           upstreamContextTokens: context ?? null,
-          outputTokens: extractOutputTokens(m),
           recommendedApi: m.recommended_api ?? null,
           source: 'live',
         };
@@ -1841,11 +1840,10 @@ function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson })
       type: type || 'chat',
       status: status || 'active',
       free: pid === 'opencode' ? isFreeOpencodeModel(modelId, raw) : false,
-      tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
+      ...modelCapabilities(raw),
       context: extractContextTokens(raw),
       contextSource: extractContextTokens(raw) === null ? 'unknown' : 'live-api',
       upstreamContextTokens: extractContextTokens(raw),
-      outputTokens: extractOutputTokens(raw),
       variants: normalizeModelVariants(raw.variants),
     };
     const bucket = modelGroups.get(pid) || [];
@@ -2208,13 +2206,12 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
           provider: provider.id,
           name: m.name || meta.name || m.modelId,
           free: Boolean(m.free || meta.free),
-          tools: m.tools !== false,
+          ...modelCapabilities(m, direct, cached, conf),
           context,
           contextSource,
           upstreamContextTokens: upstreamCtx,
           configContext: configCtx,
           overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
-          outputTokens: extractOutputTokens(meta),
           variants: m.variants,
           live: true,
           source,
@@ -2224,12 +2221,15 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
           protocol: m.protocol || provider.protocol || null,
           integrationID: m.integrationID || provider.integrationID || provider.id,
         };
-      });
+      })
+      .filter((m) => m.tools !== false);
     return { provider: provider.id, ok: true, status: 200, source, models, count: models.length };
   }
 
-  // Cache entries are config-filtered (disabled/enabled providers + allowlists).
-  const cached = applyConfigFilters(modelIdsFromCache(discovery && discovery.modelsCache, { provider: provider.id }), cfg);
+  // Only fallback discovery takes its membership from the cache. For CLI
+  // ids, retain metadata even if the local config lists only some models.
+  const cacheModels = modelIdsFromCache(discovery?.modelsCache, { provider: provider.id });
+  const cached = allowedIds ? cacheModels : applyConfigFilters(cacheModels, cfg);
   const live = await fetchZenModels({
     baseUrl: provider.baseUrl,
     token: provider.token,
@@ -2276,15 +2276,12 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         // Trust normalized parser results. Name heuristics are only a documented
         // fallback when no source metadata exists for this id at all.
         free: explicitFree || (!hasSource && isFreeOpencodeModel(id)),
-        // `opencode models` already vetted what OpenCode can use, so only the
-        // live endpoint may veto a model (stale cache flags must not).
-        tools: liveM.tools !== false,
+        ...modelCapabilities(liveM, cacheM, conf),
         context,
         contextSource,
         upstreamContextTokens: upstreamCtx,
         configContext: configCtx,
         overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
-        outputTokens: extractOutputTokens(conf),
       };
     });
   } else if (live.ok && live.models.length) {
@@ -2303,13 +2300,12 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         id: m.id,
         name: meta && meta.name && meta.name !== m.id ? meta.name : m.name || m.id,
         free: Boolean(m.free || (meta && meta.free)),
-        tools: m.tools !== false && (!meta || meta.tools !== false),
+        ...modelCapabilities(m, cacheEntry, confEntry),
         context,
         contextSource,
         upstreamContextTokens: upstreamCtx,
         configContext: configCtx,
         overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
-        outputTokens: extractOutputTokens(meta),
       };
     });
     entries.push(...configExtras(new Set(entries.map((m) => m.id))));
@@ -2327,7 +2323,7 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         upstreamContextTokens: upstreamCtx,
         configContext: configCtx,
         overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
-        outputTokens: extractOutputTokens(confEntry),
+        ...modelCapabilities(m, confEntry),
       };
     });
     const extras = configExtras(new Set(entries.map((m) => m.id))).map((m) => ({
@@ -2347,13 +2343,12 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
       provider: provider.id,
       name: m.name || m.id,
       free: Boolean(m.free),
-      tools: m.tools !== false,
+      ...modelCapabilities(m),
       context: m.context ?? m.limit?.context ?? m.context_window ?? null,
       contextSource: m.contextSource || 'unknown',
       upstreamContextTokens: m.upstreamContextTokens ?? null,
       configContext: m.configContext ?? null,
       overrideConflict: Boolean(m.overrideConflict),
-      outputTokens: m.outputTokens ?? null,
       live: Boolean(m.live) || source === 'live',
       source,
     }));
@@ -2616,12 +2611,11 @@ export function modelsFromProviderConfig(config = {}, pid) {
         provider: pid,
         name: typeof meta.name === 'string' && meta.name ? meta.name : id,
         free: pricing.known ? pricing.free : isFreeOpencodeModel(id, meta),
-        tools: meta.tool_call !== false,
+        ...modelCapabilities(meta),
         context,
         contextSource: context === null ? 'unknown' : 'config-override',
         configContext: context,
         upstreamContextTokens: null,
-        outputTokens: extractOutputTokens(meta),
         source: 'config',
       };
     });

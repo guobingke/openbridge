@@ -234,6 +234,26 @@ mid-conversation without restarting.
   in-session `/resume` uses a background daemon that cannot reach the local
   proxy, so it will not restore the model.
 
+### Find models by capability
+
+```bash
+openbridge --list --search flash --min-context 200000 --vision
+openbridge --list --favorites --tools --reasoning
+```
+
+Search matches the served id, model name or provider without regard to case.
+Combine filters to require every condition. The list shows reported token
+limits and supported capabilities. Unknown values do not match a capability
+filter. These filters only narrow the listing and never change the launch route.
+
+The same search is available at
+`GET /v1/models?q=flash&min_context=200000&vision=true`. Use `supports_tools`,
+`vision` and `reasoning` with `true` or `false` to require a known value.
+`min_context` is a positive integer token count. Filters apply before paging.
+Rows can include `context_window`, `max_output_tokens`, `modalities`, `tools`,
+`vision`, `reasoning` and provider pricing. Pricing uses the source's units.
+A model explicitly excluded from routing stays out of this list.
+
 ### Favorite models
 
 Pin frequently used models in `state.json` and manage them from the CLI:
@@ -329,6 +349,8 @@ Claude Code.
 | `--favorites` | With `--list`, show only favorite/pinned models (exits non-zero when none match) |
 | `--refresh` | Force-refresh the live OpenCode catalog (and `opencode models --refresh` when offline fallback is used) |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
+| `--log-requests` | Append one JSON line per request to a local file: route, attempts, timings and token counts, never prompts or headers ([format](docs/troubleshooting.md#request-log)) |
+| `--log-file <path>` | Write the request log to `<path>` (implies `--log-requests`) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 
@@ -556,6 +578,7 @@ and defaults to 3. The script rejects unknown options before launching clients.
 | `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
 | `OPENCODE_CONFIG_CONTENT` | Inline OpenCode config JSON passed to `opencode serve`; the serve tool bridge merges its MCP server and agent into it and never replaces your value. A value that is not a JSON object disables the bridge for that run, and the prompt-tag tool fallback applies |
 | `OPENCODE_PATH` | Explicit path to the `opencode` executable for the `opencode` client harness |
+| `OPENBRIDGE_LOG_REQUESTS` | Set to `1` for the same effect as `--log-requests` |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
@@ -569,7 +592,7 @@ provided.
 
 ## Local API
 
-- **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `favorite=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text`. Each model includes `is_favorite` (boolean). Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
+- **`GET /v1/models`** returns the Anthropic-shaped model catalog (`data`, `has_more`, `first_id`, `last_id`, `next_cursor`). It accepts `limit` (integer `1`–`1000`, default `1000`), `after_id` and `before_id` cursors (mutually exclusive), `search`/`q`/`query` substring matching, `provider`, `free=true|false`, `favorite=true|false`, `lifecycle=active|deprecated|retired`, and `capability=chat|text|vision|tools|reasoning` (comma-separated alternatives). See [capability filters](#find-models-by-capability) for combined requirements. Each model includes `is_favorite` (boolean). Invalid values return `400 invalid_request_error`; unknown cursors also return `400`. `next_cursor` is the id to pass as `after_id` (or `before_id` when paging backwards) for the next page. Model metadata has no reliable creation timestamp, so `created_at` is omitted unless a provider supplies one; OpenBridge does not fabricate a constant date. When normalized served ids collide, OpenBridge keeps the explicit/default or canonical raw route, drops the shadowed duplicate, and warns.
 - **Anthropic-native passthrough** preserves safe upstream response metadata (`request-id`, `x-request-id`, `retry-after`, `anthropic-ratelimit-*`, `x-ratelimit-*`, and equivalents) while stripping hop-by-hop headers. It forwards the client's `anthropic-*` and `x-claude-code-*` request headers (beta capabilities, compaction markers, `safeguards`) and the request body fields unchanged; credential headers stay OpenBridge's own. Transparent OpenAI translation preserves Anthropic-style `msg_` ids without double-prefixing.
 
 ## Claude Code gateway protocol: Auto Mode and context windows
@@ -788,6 +811,7 @@ src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/spawn.js             safe cross-platform spawning
 src/banner.js            startup wordmark/arch banner and ANSI fallbacks
 src/redact.js            credential masking for logs, errors and doctor output
+src/request-trace.js     opt-in JSON Lines request log (--log-requests)
 src/version.js           single package-version read
 test/*.test.js           dependency-free node:test suites
 docs/                    installation, architecture, troubleshooting, verification
@@ -807,37 +831,40 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (225 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (227 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (27 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
-  <a href="https://github.com/guobingke" title="guobingke (18 contributions)"><img src="assets/contributors/guobingke.svg" width="64" height="64" alt="guobingke"></a>
   <a href="https://github.com/liluollk" title="liluollk (15 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
+  <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (13 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
-  <a href="https://github.com/zt90nqm" title="zt90nqm (11 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
+  <a href="https://github.com/guobingke" title="guobingke (12 contributions)"><img src="assets/contributors/guobingke.svg" width="64" height="64" alt="guobingke"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (9 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
   <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (9 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
+  <a href="https://github.com/tamdt131005" title="tamdt131005 (6 contributions)"><img src="assets/contributors/tamdt131005.svg" width="64" height="64" alt="tamdt131005"></a>
   <a href="https://github.com/EvenFuzzball70" title="EvenFuzzball70 (5 contributions)"><img src="assets/contributors/EvenFuzzball70.svg" width="64" height="64" alt="EvenFuzzball70"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/musaaak" title="musaaak (5 contributions)"><img src="assets/contributors/musaaak.svg" width="64" height="64" alt="musaaak"></a>
   <a href="https://github.com/BalderSKY" title="BalderSKY (4 contributions)"><img src="assets/contributors/BalderSKY.svg" width="64" height="64" alt="BalderSKY"></a>
   <a href="https://github.com/Dani-Google" title="Dani-Google (4 contributions)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
-  <a href="https://github.com/tamdt131005" title="tamdt131005 (4 contributions)"><img src="assets/contributors/tamdt131005.svg" width="64" height="64" alt="tamdt131005"></a>
-  <a href="https://github.com/Amaann190" title="Amaann190 (2 contributions)"><img src="assets/contributors/Amaann190.svg" width="64" height="64" alt="Amaann190"></a>
+  <a href="https://github.com/Amaann190" title="Amaann190 (3 contributions)"><img src="assets/contributors/Amaann190.svg" width="64" height="64" alt="Amaann190"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/pawanshrivas7" title="pawanshrivas7 (2 contributions)"><img src="assets/contributors/pawanshrivas7.svg" width="64" height="64" alt="pawanshrivas7"></a>
   <a href="https://github.com/prascli" title="prascli (2 contributions)"><img src="assets/contributors/prascli.svg" width="64" height="64" alt="prascli"></a>
   <a href="https://github.com/z15332866041-glitch" title="z15332866041-glitch (2 contributions)"><img src="assets/contributors/z15332866041-glitch.svg" width="64" height="64" alt="z15332866041-glitch"></a>
+  <a href="https://github.com/aliang5204" title="aliang5204 (1 contribution)"><img src="assets/contributors/aliang5204.svg" width="64" height="64" alt="aliang5204"></a>
   <a href="https://github.com/ankitroycodes" title="ankitroycodes (1 contribution)"><img src="assets/contributors/ankitroycodes.svg" width="64" height="64" alt="ankitroycodes"></a>
   <a href="https://github.com/Anshieee" title="Anshieee (1 contribution)"><img src="assets/contributors/Anshieee.svg" width="64" height="64" alt="Anshieee"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
   <a href="https://github.com/Divyanshgupta2580" title="Divyanshgupta2580 (1 contribution)"><img src="assets/contributors/Divyanshgupta2580.svg" width="64" height="64" alt="Divyanshgupta2580"></a>
+  <a href="https://github.com/kavinraja" title="kavinraja (1 contribution)"><img src="assets/contributors/kavinraja.svg" width="64" height="64" alt="kavinraja"></a>
   <a href="https://github.com/ladyvengean" title="ladyvengean (1 contribution)"><img src="assets/contributors/ladyvengean.svg" width="64" height="64" alt="ladyvengean"></a>
   <a href="https://github.com/Phantom6Paradise7" title="Phantom6Paradise7 (1 contribution)"><img src="assets/contributors/Phantom6Paradise7.svg" width="64" height="64" alt="Phantom6Paradise7"></a>
   <a href="https://github.com/pranaykhodade1922-dot" title="pranaykhodade1922-dot (1 contribution)"><img src="assets/contributors/pranaykhodade1922-dot.svg" width="64" height="64" alt="pranaykhodade1922-dot"></a>
   <a href="https://github.com/rajvveer" title="rajvveer (1 contribution)"><img src="assets/contributors/rajvveer.svg" width="64" height="64" alt="rajvveer"></a>
   <a href="https://github.com/techkayacodes" title="techkayacodes (1 contribution)"><img src="assets/contributors/techkayacodes.svg" width="64" height="64" alt="techkayacodes"></a>
   <a href="https://github.com/webdevsamran" title="webdevsamran (1 contribution)"><img src="assets/contributors/webdevsamran.svg" width="64" height="64" alt="webdevsamran"></a>
+  <a href="https://github.com/WhiteSailLabs" title="WhiteSailLabs (1 contribution)"><img src="assets/contributors/WhiteSailLabs.svg" width="64" height="64" alt="WhiteSailLabs"></a>
   <a href="https://github.com/xbsheng" title="xbsheng (1 contribution)"><img src="assets/contributors/xbsheng.svg" width="64" height="64" alt="xbsheng"></a>
   <a href="https://github.com/y-67-l" title="y-67-l (1 contribution)"><img src="assets/contributors/y-67-l.svg" width="64" height="64" alt="y-67-l"></a>
 </p>

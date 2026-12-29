@@ -52,6 +52,7 @@ and no API keys are copied or rewritten.
 | `src/ui.js` | Animated preflight, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
 | `src/banner.js` | Startup wordmark and bridge-arch banner rendering, ANSI color/depth handling, and non-TTY, CI and narrow-terminal fallbacks. |
 | `src/redact.js` | Masks URL credentials and key-like tokens in logs, error responses and `openbridge doctor` output, and bounds upstream error text. |
+| `src/request-trace.js` | Builds the `--log-requests` entry for one request from a fixed list of fields and appends it to a JSON Lines file. |
 | `src/version.js` | Reads the package version once, for the CLI and UI. |
 
 ## Startup sequence
@@ -79,6 +80,14 @@ and no API keys are copied or rewritten.
    back rather than using a partial catalog. Child stderr diagnostics keep
    the last 4096 characters. While waiting for `opencode serve`, each pipe
    retains only a 4096-character window plus the readiness values.
+   Catalog discovery normalizes tool, reasoning and image support, modalities,
+   pricing and output limits in `src/model-capabilities.js`. Each known live
+   field wins over cache and then config, including an explicit false. Context
+   overrides retain their existing priority. The CLI supplies membership when
+   available, so a partial provider config cannot hide a cached tool veto.
+   Missing tool metadata stays routable but does not match an explicit filter.
+   The CLI and HTTP list share the same predicate after alias and variant
+   resolution and before applying the display limit or cursor.
 4. **Resolve launch routes.** `--model` / `-m` and `--haiku-model` each take
    precedence over their respective environment variables. Each explicit
    choice, including an alias, must resolve to a routable chat model in the
@@ -511,7 +520,13 @@ suggesting Go unless the workspace is entitled.
 - OpenBridge is not in `claude -p` print mode; `NO_COLOR`/`OPENBRIDGE_NO_UI=1`
   disable all ANSI output.
 - Once the interactive TUI owns the terminal, the proxy is put in quiet mode so
-  no background log line can corrupt the screen.
+  no background log line can corrupt the screen. `setQuiet(true)` silences both
+  the `logger` and the `warn` callback of `startProxy`; a one-time warning held
+  back this way is given after `setQuiet(false)`. With `--verbose` the CLI does
+  not enable quiet mode.
+- `--log-requests` writes to a file, never to the terminal, and works with or
+  without `--verbose`. Library users pass `onRequestTrace` to `startProxy` and
+  get the same entries as objects.
 - `--verbose` writes routing and translation logs to stderr, never stdout. Log
   lines are redacted by `src/redact.js` first.
 - `-p`/non-TTY mode prints a one-time authentication hint instead of animation.
@@ -621,6 +636,8 @@ client ──► ingress route ──► canonical request ──► backend ─
 - **`src/protocols/`** has one adapter per wire format: Anthropic Messages, OpenAI
   Chat, OpenAI Responses and Gemini. Each converts to and from one internal
   request and event shape, so a new format needs one adapter, not one per pair.
+  When forwarding a multimodal user message to OpenAI Chat, the adapter keeps
+  text and images in input order, including after a tool result.
   The internal usage counts separate uncached input, cache reads and cache
   writes. Messages exposes those separately; OpenAI and Gemini prompt totals
   include all three, even when a CLI reports usage only at the end of a stream.

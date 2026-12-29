@@ -32,7 +32,7 @@ test('--list count, entries, collision winner, and --favorites match /v1/models'
     { id: 'alpha-x' },
     { id: 'alpha/alpha-x' },
     { id: 'claude-code/alpha-x' },
-    { id: 'unique-model' },
+    { id: 'unique-model', tool_call: true, reasoning: true, vision: true, context_length: 200000 },
   ];
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -128,6 +128,15 @@ test('--list count, entries, collision winner, and --favorites match /v1/models'
   assert.match(parsedFull.rows[0], /^claude-code\/alpha\/alpha-x — Canonical X$/);
   assert.match(fullList.stdout, /\+ alpha \(connected\) — 3 models \(/);
   assert.match(fullList.stderr, /model id collision for claude-code\/alpha\/alpha-x: keeping alpha\/alpha-x/);
+
+  const filtered = await execFileAsync(process.execPath, [
+    CLI, '--list', '--search', 'UNIQUE', '--min-context=200000', '--vision', '--tools', '--reasoning',
+  ], { cwd: home, env });
+  assert.deepEqual(parseListedModels(filtered.stdout).rows, [
+    'claude-code/alpha/unique-model — Unique [200000 context, tools, vision, reasoning]',
+  ]);
+  const empty = await execFileAsync(process.execPath, [CLI, '--list', '--min-context', '200001'], { cwd: home, env });
+  assert.equal(parseListedModels(empty.stdout).count, 0);
 
   const overrideServed = await fetchServed({ provider: 'alpha', modelId: 'claude-code/alpha-x' });
   const overrideList = await execFileAsync(process.execPath, [CLI, '--list', '--model', 'alpha/claude-code/alpha-x'], { cwd: home, env });

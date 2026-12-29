@@ -417,6 +417,8 @@ test('live /api/model variant arrays normalize into the internal variant map and
         providerID: 'opencode',
         type: 'chat',
         name: 'Hy4.1 flash',
+        capabilities: { input: { image: true }, reasoning: { supported: true } },
+        limit: { output: 4096 },
         package: '@opencode/ai/providers/openai-compatible',
         settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
         context: 32768,
@@ -435,6 +437,10 @@ test('live /api/model variant arrays normalize into the internal variant map and
   const catalog = await fetchOpencodeServiceCatalog({ homedir: home, env, allowSpawn: false });
   assert.equal(catalog.ok, true, JSON.stringify(catalog));
   const entry = catalog.models.find((m) => m.modelId === 'hy4.1-flash');
+  assert.equal(entry.vision, true);
+  assert.equal(entry.reasoning, true);
+  assert.equal(entry.outputTokens, 4096);
+  assert.equal(entry.tools, undefined);
   assert.deepEqual(entry.variants, {
     none: { reasoning: { effort: 'none' } },
     high: { reasoning: { effort: 'high' } },

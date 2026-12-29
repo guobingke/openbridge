@@ -98,6 +98,7 @@ export function extractOutputTokens(record) {
   if (!record || typeof record !== 'object') return null;
   const limit = record.limit && typeof record.limit === 'object' ? record.limit : null;
   return firstPositive(
+    record.outputTokens,
     record.max_output_tokens,
     record.maxOutputTokens,
     record.max_output,
